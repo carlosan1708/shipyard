@@ -67,7 +67,7 @@ class BudgetReachedError extends Error {
 class RunStoppedError extends Error {}
 
 /** Every stage, in the order a run goes through them. */
-export const STAGES = ["triage", "plan", "implement", "design", "review", "revise", "security", "security-recheck", "harden", "e2e", "repair", "docs", "release", "cloud-release"] as const;
+export const STAGES = ["triage", "plan", "implement", "design", "review", "revise", "security", "security-recheck", "harden", "e2e", "repair", "review-recheck", "docs", "release", "cloud-release"] as const;
 export type StageName = (typeof STAGES)[number] | "reference" | "orchestrate" | RevisionSpecialist;
 
 const REVISION_SPECIALISTS = {
@@ -669,6 +669,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
       [parallelReview, parallelAudit] = await runParallelReviews([reviewSpec, auditSpec], run, deps);
     }
     let revisionCommit: string | undefined;
+    let reviewCorrection: { findings: string; summary: string } | undefined;
     if (reviewSpec) {
       const review = parallelReview ?? await runStage(reviewSpec, run, deps);
       if (review.stopped) return finish("stopped");
@@ -699,6 +700,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
         await commit(revise);
         revisionCommit = revise.record.commit;
         implementerSession = revise.session ?? implementerSession;
+        reviewCorrection = { findings: review.summary, summary: revise.summary };
       }
     }
 
@@ -780,6 +782,26 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
         if (!repair.passed) return finish("failed");
         await commit(repair);
       } else if (!e2e.passed) {
+        return finish("failed");
+      }
+    }
+
+    // Independently verify the corrected code, even when the implementer only explained a disagreement.
+    if (reviewSpec && (reviewCorrection || run.stages.some(({ name, commit }) =>
+      commit && (name === "harden" || name === "repair")))) {
+      const recheck = await runStage({
+        ...reviewSpec,
+        name: "review-recheck",
+        failureContinues: false,
+        prompt: [
+          reviewSpec.prompt,
+          "This is the code review after corrections.",
+          reviewCorrection && `<previous-findings>\n${reviewCorrection.findings}\n</previous-findings>\n\n<correction-summary>\n${reviewCorrection.summary}\n</correction-summary>`,
+        ].filter(Boolean).join("\n\n"),
+      }, run, deps);
+      if (recheck.stopped) return finish("stopped");
+      if (!recheck.passed) {
+        run.error = recheck.summary || "The code review needs a verdict on the corrected changes.";
         return finish("failed");
       }
     }
@@ -1239,7 +1261,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     if (judgement?.summary !== undefined) summary = judgement.summary;
     if (judgement?.output !== undefined) output = judgement.output;
     const judgeFailed = judgement !== undefined && !judgement.passed;
-    if (judgement) log(`    ${judgement.passed ? "✓" : "✗"} ${spec.name === "review" ? "review verdict" : "check"}`);
+    if (judgement) log(`    ${judgement.passed ? "✓" : "✗"} ${["review", "review-recheck"].includes(spec.name) ? "review verdict" : "check"}`);
     const passed = !noChanges && !failed && !judgeFailed;
 
     const record: AttemptRecord = {

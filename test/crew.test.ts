@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { applyEdits, loadTasks, makeSandbox, runHidden } from "../src/eval.ts";
 import { git } from "../src/exec.ts";
 import { checkToolUse, inLane } from "../src/guards.ts";
 import { runPipeline, type PipelineDeps } from "../src/pipeline.ts";
@@ -147,6 +148,7 @@ test("a review that requests changes sends the findings back to the implementer'
       },
     }),
     fix,
+    () => ({ structured: approve }),
   ]);
 
   const run = await runPipeline({ target, kind: "feature", request: "add() handles API input", crew: ["review"] }, deps);
@@ -156,12 +158,65 @@ test("a review that requests changes sends the findings back to the implementer'
     ["implement", "passed"],
     ["review", "failed"],
     ["revise", "passed"],
+    ["review-recheck", "passed"],
   ]);
   const revise = runner.calls[2]!;
   assert.equal(revise.role.name, "backend");
   assert.equal(revise.resumeSessionId, "session-backend");
   assert.match(revise.prompt, /\[major\] src\/add\.js:1: Numeric strings from the API get concatenated\.\n {2}→ Coerce with Number\(\)\./);
+  const recheck = runner.calls[3]!;
+  assert.equal(recheck.role.name, "reviewer");
+  assert.equal(recheck.resumeSessionId, undefined);
+  assert.match(recheck.prompt, /<previous-findings>[\s\S]*Numeric strings from the API get concatenated/);
   assert.match(await git(["log", "-1", "--format=%s", run.branch], run.repo), /^shipyard\(revise\)/);
+});
+
+test("a missing application index stays blocked until an independent reviewer verifies the correction", async (t) => {
+  const task = loadTasks().find(({ id }) => id === "bug-missing-application-index");
+  assert.ok(task?.seed);
+  const indexPath = "firestore.indexes.json";
+  const missingIndex = "The Applied page query requires a composite Firestore index.";
+  const reviewIndex = async (req: Parameters<Step>[0]) => {
+    assert.equal(req.role.name, "reviewer");
+    assert.equal(req.resumeSessionId, undefined);
+    const result = await runHidden(task, req.cwd);
+    return { structured: result.code === 0 ? approve : {
+      verdict: "request_changes", summary: missingIndex,
+      findings: [{ severity: "blocker", file: indexPath, line: 2, issue: missingIndex }],
+    } };
+  };
+
+  for (const provider of ["claude", "codex"] as const) {
+    for (const corrected of [false, true]) {
+      await t.test(`${provider}: ${corrected ? "index restored" : "index still missing"}`, async () => {
+        const repo = await makeSandbox(task, []);
+        const manifest = readFileSync(join(repo, indexPath), "utf8");
+        const { deps, runner, target } = await setup([
+          (req) => applyEdits(req.cwd, task.seed!),
+          reviewIndex,
+          (req) => {
+            if (corrected) writeFiles(req.cwd, { [indexPath]: manifest });
+            return { summary: "Reviewed the index requirements." };
+          },
+          async (req) => {
+            assert.match(req.prompt, /<previous-findings>[\s\S]*requires a composite Firestore index/);
+            assert.match(req.prompt, /<correction-summary>\nReviewed the index requirements/);
+            return reviewIndex(req);
+          },
+          () => ({ summary: "Release notes ready." }),
+        ], { path: repo });
+
+        const run = await runPipeline({ target, kind: "feature", request: task.request, provider, crew: ["review", "release"] }, deps);
+        assert.equal(run.status, corrected ? "passed" : "failed", run.error ?? "unexpected final run status");
+        const revision = run.stages.find(({ name }) => name === "revise");
+        assert.equal(revision?.attempts.at(-1)?.gates[0]?.code, 0, "the normal check passes even without the index");
+        assert.equal(run.stages.find(({ name }) => name === "review-recheck")?.status, corrected ? "passed" : "failed");
+        assert.equal(run.stages.some(({ name }) => name === "release"), corrected);
+        assert.equal(runner.calls.length, corrected ? 5 : 4);
+        if (!corrected) assert.match(run.error ?? "", /requires a composite Firestore index/);
+      });
+    }
+  }
 });
 
 test("the UI/UX stage polishes the implemented work before review and preserves E2E tests", async () => {
@@ -221,6 +276,10 @@ test("the implementer may disagree with a finding: no change, an explanation, an
     fix,
     () => ({ structured: { verdict: "request_changes", summary: "x", findings: [{ severity: "major", issue: "Rename add() to sum()." }] } }),
     () => ({ summary: "I kept add(): it's the public API name used by callers; renaming would break them." }),
+    (req) => {
+      assert.match(req.prompt, /<correction-summary>\nI kept add\(\)/);
+      return { structured: approve };
+    },
   ]);
   const run = await runPipeline({ target, kind: "feature", request: "x", crew: ["review"] }, deps);
   assert.equal(run.status, "passed");
@@ -272,17 +331,24 @@ test("docs may change nothing, but may only change docs", async () => {
   assert.equal(run2.stages[1]!.commit, undefined);
 });
 
-test("the frontend implementer builds, revises and repairs", async () => {
+test("the frontend implementer repairs the E2E failure and the reviewer checks the new code", async () => {
   const { runner, deps, target } = await setup([
     (req) => writeFiles(req.cwd, { "src/add.js": "export const add = (a, b) => a + b;\n", "test/add.test.js": UNIT_TEST }),
+    () => ({ structured: approve }),
     (req) => writeFiles(req.cwd, { "e2e/add.e2e.test.js": 'import { test } from "node:test";\nimport assert from "node:assert/strict";\nimport { add } from "../src/add.js";\ntest("e2e", () => assert.equal(add("2", "3"), 5));\n' }),
     fix,
+    (req) => {
+      assert.match(readFileSync(join(req.cwd, "src/add.js"), "utf8"), /Number\(a\)/);
+      assert.equal(req.resumeSessionId, undefined);
+      return { structured: approve };
+    },
   ]);
-  const run = await runPipeline({ target, kind: "feature", request: "x", implementer: "frontend" }, deps);
+  const run = await runPipeline({ target, kind: "feature", request: "x", implementer: "frontend", crew: ["review", "e2e", "repair"] }, deps);
   assert.equal(run.status, "passed");
   assert.equal(run.implementer, "frontend");
-  assert.deepEqual(runner.calls.map((c) => c.role.name), ["frontend", "e2e-tester", "frontend"]);
-  assert.equal(runner.calls[2]!.resumeSessionId, "session-frontend");
+  assert.deepEqual(runner.calls.map((c) => c.role.name), ["frontend", "reviewer", "e2e-tester", "frontend", "reviewer"]);
+  assert.equal(runner.calls[3]!.resumeSessionId, "session-frontend");
+  assert.equal(run.stages.at(-1)?.name, "review-recheck");
 });
 
 test("a runner that throws closes the stage as failed instead of leaving it running", async () => {

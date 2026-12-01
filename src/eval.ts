@@ -4,7 +4,7 @@ import { basename, join } from "node:path";
 import { addTokenUsage, type TokenUsage } from "./agent.ts";
 import { providerOptions, SHIPYARD_ROOT, type Provider, type Target } from "./config.ts";
 import { sh, type ExecResult } from "./exec.ts";
-import { runPipeline, type PipelineDeps } from "./pipeline.ts";
+import { runPipeline, type OptionalStage, type PipelineDeps } from "./pipeline.ts";
 import type { RunKind, RunStatus } from "./store.ts";
 import { initRepoWithCommit } from "./worktree.ts";
 
@@ -27,6 +27,9 @@ export interface EvalTask {
   title: string;
   /** What the agents are told: a user-style bug report or feature request. */
   request: string;
+  /** Optional app under evals/fixtures/ and the crew needed to exercise the scenario. */
+  fixture?: string;
+  crew?: OptionalStage[];
   /** Bug tasks: edits that introduce the bug. */
   seed?: FileEdit[];
   /** Feature tasks: a known-good solution, used only to validate the hidden test. */
@@ -69,14 +72,18 @@ export function applyEdits(root: string, edits: FileEdit[]): void {
   for (const edit of edits) {
     const file = join(root, edit.file);
     const text = readFileSync(file, "utf8");
-    const count = text.split(edit.find).length - 1;
+    const newline = text.includes("\r\n") ? "\r\n" : "\n";
+    const find = edit.find.replace(/\r?\n/g, newline);
+    const replacement = edit.replace.replace(/\r?\n/g, newline);
+    const count = text.split(find).length - 1;
     if (count !== 1) throw new Error(`${edit.file}: expected the find text exactly once, found ${count}`);
-    writeFileSync(file, text.replace(edit.find, () => edit.replace));
+    writeFileSync(file, text.replace(find, () => replacement));
   }
 }
 
 /** Copy the demo app into a fresh temp folder, apply edits, and make it a git repo with one commit. */
-export async function makeSandbox(task: EvalTask, edits: FileEdit[] = task.seed ?? [], appDir = DEMO_APP_DIR): Promise<string> {
+export async function makeSandbox(task: EvalTask, edits: FileEdit[] = task.seed ?? [],
+  appDir = task.fixture ? join(EVALS_DIR, "fixtures", task.fixture) : DEMO_APP_DIR): Promise<string> {
   const dir = join(mkdtempSync(join(tmpdir(), `shipyard-${task.id}-`)), "repo");
   cpSync(appDir, dir, { recursive: true, filter: (src) => !src.includes("node_modules") });
   applyEdits(dir, edits);
@@ -144,7 +151,7 @@ export async function runEval(tasks: EvalTask[], deps: PipelineDeps, provider = 
     try {
       const repo = await makeSandbox(task);
       const target: Target = { name: `eval-${task.id}`, path: repo, test: APP_TEST, e2e: APP_E2E };
-      run = await runPipeline({ target, kind: task.kind, request: task.request, provider, tags: ["eval", task.id] }, deps);
+      run = await runPipeline({ target, kind: task.kind, request: task.request, crew: task.crew, provider, tags: ["eval", task.id] }, deps);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       log(`  setup error: ${message}`);

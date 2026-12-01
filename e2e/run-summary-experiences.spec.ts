@@ -196,6 +196,32 @@ test("a stopped run shows resume as the next step without starting it", async ({
   expect(submissions).toEqual([`/api/runs/${stopped.id}/resume`]);
 });
 
+test("an unresolved code review shows its finding and opens the details", async ({ scenario, page }) => {
+  const run = scenario.record("missing-application-index", "failed");
+  const issue = "The Applied page query requires a composite Firestore index.";
+  run.crew = ["review"];
+  run.stages = [{
+    name: "review-recheck", role: "reviewer", status: "failed", attempts: [{
+      attempt: 1, agentOk: true, costUsd: 0, durationMs: 1000, turns: 1,
+      summary: issue, gates: [], passed: false, output: {
+        verdict: "request_changes", summary: issue,
+        findings: [{ severity: "blocker", file: "firestore.indexes.json", line: 2, issue }],
+      },
+    }],
+  }];
+  scenario.save(run);
+  await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({
+    json: { handoff: { fileCount: 1, uncommittedCount: 0, files: [] } },
+  }));
+  await scenario.open(run.id);
+  const { update, side } = openRunControls(page);
+  await expect(update.getByRole("heading", { name: "Code review needs attention" })).toBeVisible();
+  await expect(update).toContainText(issue);
+  await expect(update.getByRole("button", { name: "Preview GitHub draft" })).toHaveCount(0);
+  await update.getByRole("button", { name: "Review findings", exact: true }).click();
+  await expect(side.getByRole("region", { name: "Run details" })).toBeVisible();
+});
+
 test("an unchanged run explains no-op completion without urging the user to preview", async ({ scenario, page }) => {
   test.skip(process.env.SHIPYARD_RECORD_DEMO === "1", "The recording follows the feature workflow.");
   const unchanged = scenario.record("unchanged-run", "passed");

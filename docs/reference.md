@@ -80,7 +80,7 @@ Search and filter the run list by repository and status. Each run shows the loca
 | Triage | Bug triager | Tests | Adds a failing reproduction and proposes the expected behavior. |
 | Plan | Planner | Read-only | Produces a plan for the implementer. |
 | Implement | Backend, frontend, or dependency updater | Worktree | Unit tests pass. |
-| Review → revise | Reviewer, then implementer if needed | Read-only review, then worktree edits | Blocking findings get a revision and another unit gate. |
+| Review → revise → recheck | Reviewer and implementer | Read-only reviews and worktree edits | Blocking findings trigger a correction and project checks. A fresh review checks the corrected code after any subsequent fixes. An unresolved blocker or major finding keeps the run from completing. |
 | Security → harden | Security auditor, then implementer if needed | Read-only audit, then worktree edits | Critical or high findings get a repair and another unit gate. |
 | E2E → repair | E2E tester, then implementer if needed | Tests for E2E. Repair excludes E2E tests. | End-to-end checks pass. |
 | Docs | Docs writer | Documentation | Updates user-facing docs where needed. |

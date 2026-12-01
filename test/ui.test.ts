@@ -652,7 +652,7 @@ test("the server needs its token, checks Host and Origin, and serves the API", a
     const state = JSON.parse((await request(server.port, "/api/state", { headers: auth })).body);
     assert.equal(state.acceptsAttachments, true);
     assert.deepEqual(state.targets.map((t: { name: string }) => t.name), ["t0"]);
-    assert.deepEqual(state.stages, ["triage", "plan", "implement", "design", "review", "revise", "security", "security-recheck", "harden", "e2e", "repair", "docs", "release", "cloud-release"]);
+    assert.deepEqual(state.stages, ["triage", "plan", "implement", "design", "review", "revise", "security", "security-recheck", "harden", "e2e", "repair", "review-recheck", "docs", "release", "cloud-release"]);
     assert.deepEqual(state.optionalStages, ["triage", "plan", "design", "review", "security", "e2e", "repair", "docs", "release", "cloud-release"]);
     assert.deepEqual(state.implementers, ["backend", "frontend", "ui-ux"]);
     assert.deepEqual(state.config.models, ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]);
