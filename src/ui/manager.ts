@@ -465,7 +465,8 @@ export class RunManager {
     const provider = run.provider ?? "claude";
     if (provider === "codex" && !this.opts.codexRunner) throw new UserError("Codex runs are unavailable in this UI session");
     // Older records predate saved checkpoint settings. Review each remaining stage on resume.
-    const checkpoints = STAGES.filter((stage) => run.checkpointStages?.includes(stage) ?? true);
+    const checkpoints = STAGES.filter((stage) => !run.checkpointStages || run.checkpointStages.includes(stage) ||
+      stage === "review-recheck" && run.checkpointStages.includes("review"));
     if (pause && isBudget(budgetUsd)) {
       run.budgetUsd = budgetUsd;
       this.store.event(run.id, { type: "budget_increased", previousBudgetUsd: pause.current, budgetUsd });
@@ -547,7 +548,7 @@ export class RunManager {
           sharedReferences,
           continueBranch: { ...source, baseSha, branchBaseSha: source.branchBaseSha ?? source.baseSha },
           followUp: { runId, brief: run.followUp?.brief ?? run.request, baseSha, orchestrated: true, attachments, review },
-        }, review && source.checkpointStages?.includes("review-recheck") ? ["review-recheck"] : [], id);
+        }, review && source.checkpointStages?.some((stage) => stage === "review" || stage === "review-recheck") ? ["review-recheck"] : [], id);
         void this.whenDone(id).finally(release);
         return id;
       });
@@ -696,7 +697,7 @@ export class RunManager {
   }
 
   private canPrepareBranch(run: RunRecord): boolean {
-    return this.canGiveFeedback(run) && run.status === "failed" && Boolean(run.followUp) && !recoverableStage(run) &&
+    return this.canGiveFeedback(run) && run.status === "failed" && Boolean(run.followUp) && !run.followUp?.review && !recoverableStage(run) &&
       run.stages.at(-1)?.attempts.at(-1)?.noChanges === true && !run.stages.some((stage) => stage.commit) &&
       /\bsquash\b/i.test(run.request) && /\b(?:branch|commits?|history)\b/i.test(run.request);
   }

@@ -2054,7 +2054,7 @@ test("the handoff can verify a finished worktree and approve references without 
   }
 });
 
-test("a blocked code review can be fixed on the same branch and requires a fresh verdict", async () => {
+test("a blocked code review can be fixed on the same branch and requires a fresh verdict", { timeout: 60_000 }, async () => {
   const issue = "Numeric strings are concatenated instead of added.";
   const blocked = { verdict: "request_changes", summary: issue,
     findings: [{ severity: "blocker", file: "src/add.js", line: 1, issue }] };
@@ -2082,7 +2082,12 @@ test("a blocked code review can be fixed on the same branch and requires a fresh
     },
   ]);
   try {
-    const id = manager.start({ target: "t0", kind: "feature", request: "Add numeric input", crew: ["review"], checkpoints: [] });
+    const id = manager.start({ target: "t0", kind: "feature", request: "Add numeric input", crew: ["review"], checkpoints: ["review"] });
+    const review = await nextItem(manager, (item) => item.runId === id && item.stage === "review");
+    manager.answer(review.id, { kind: "checkpoint", action: "continue" });
+    const recheck = await nextItem(manager, (item) => item.runId === id && item.stage === "review-recheck");
+    assert.ok(recheck.kind === "checkpoint" && recheck.checkpoint.canContinue);
+    manager.answer(recheck.id, { kind: "checkpoint", action: "continue" });
     const source = await manager.whenDone(id);
     assert.ok(source);
     sourceBase = source.baseSha;
@@ -2090,6 +2095,9 @@ test("a blocked code review can be fixed on the same branch and requires a fresh
     assert.equal((await manager.result(id)).canGiveFeedback, true);
 
     const revisionId = await manager.startFollowUp(id, { message: "Fix the review finding" });
+    const confirmed = await nextItem(manager, (item) => item.runId === revisionId && item.stage === "review-recheck");
+    assert.ok(confirmed.kind === "checkpoint" && confirmed.checkpoint.outcome === "passed");
+    manager.answer(confirmed.id, { kind: "checkpoint", action: "continue" });
     const revision = await manager.whenDone(revisionId);
     assert.equal(revision?.status, "passed", revision?.error ?? "revision did not pass");
     assert.equal(revision?.branch, source.branch);

@@ -402,7 +402,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
 
   const codeReview = (role: Role, prompt: string, name: "review" | "review-recheck"): StageSpec => ({
     name, role, lane: "none", readOnly: true, prompt, gates: [], maxAttempts: 1,
-    failureContinues: name === "review",
+    failureContinues: true,
     outputSchema: REVIEW_SCHEMA as unknown as Record<string, unknown>,
     judge: (r) => {
       if (!isReviewVerdict(r.structured)) return { passed: false, summary: r.summary || "The reviewer returned no verdict." };
@@ -1336,7 +1336,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
       return done("stopped");
     }
     if (decision.action === "continue") {
-      log(passed ? `    ✓ approved` : `    → continuing past the failure`);
+      log(passed ? `    ✓ approved` : spec.name === "review-recheck" ? `    ■ unresolved code review` : `    → continuing past the failure`);
       return done(passed ? "passed" : "failed");
     }
     log(`    ↻ feedback sent to ${spec.role.name}`);

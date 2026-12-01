@@ -2187,7 +2187,9 @@ function checkpointBody(item, send) {
       h(
         "button",
         { type: "button", class: "btn btn-primary btn-sm", onclick: () => send({ kind: "checkpoint", action: "continue" }) },
-        c.outcome === "passed" ? ({ plan: "Approve the plan", triage: "Approve expected behavior" }[c.stage] ?? "Approve") : ["review", "security", "security-recheck"].includes(c.stage) ? "Send findings to the implementer" : "Send failure to the implementer",
+        c.outcome === "passed" ? ({ plan: "Approve the plan", triage: "Approve expected behavior" }[c.stage] ?? "Approve") :
+          c.stage === "review-recheck" ? "Keep run blocked" :
+            ["review", "security", "security-recheck"].includes(c.stage) ? "Send findings to the implementer" : "Send failure to the implementer",
       ),
     );
   }
