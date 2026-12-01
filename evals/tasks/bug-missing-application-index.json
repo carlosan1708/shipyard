@@ -1,0 +1,16 @@
+{
+  "id": "bug-missing-application-index",
+  "kind": "bug",
+  "title": "Application totals load but cards fail",
+  "request": "The hosted dashboard shows two Applied applications, but opening that column gives a server error. The same flow works locally. Make the hosted view return the existing cards in order and add coverage for this failure.",
+  "fixture": "indexed-applications",
+  "crew": ["review", "e2e", "repair"],
+  "seed": [
+    {
+      "file": "firestore.indexes.json",
+      "find": "\"collectionGroup\": \"applications\"",
+      "replace": "\"collectionGroup\": \"application_drafts\""
+    }
+  ],
+  "hidden": "hidden/application-index.test.js"
+}

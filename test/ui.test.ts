@@ -652,7 +652,7 @@ test("the server needs its token, checks Host and Origin, and serves the API", a
     const state = JSON.parse((await request(server.port, "/api/state", { headers: auth })).body);
     assert.equal(state.acceptsAttachments, true);
     assert.deepEqual(state.targets.map((t: { name: string }) => t.name), ["t0"]);
-    assert.deepEqual(state.stages, ["triage", "plan", "implement", "design", "review", "revise", "security", "security-recheck", "harden", "e2e", "repair", "docs", "release", "cloud-release"]);
+    assert.deepEqual(state.stages, ["triage", "plan", "implement", "design", "review", "revise", "security", "security-recheck", "harden", "e2e", "repair", "review-recheck", "docs", "release", "cloud-release"]);
     assert.deepEqual(state.optionalStages, ["triage", "plan", "design", "review", "security", "e2e", "repair", "docs", "release", "cloud-release"]);
     assert.deepEqual(state.implementers, ["backend", "frontend", "ui-ux"]);
     assert.deepEqual(state.config.models, ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]);
@@ -2054,6 +2054,66 @@ test("the handoff can verify a finished worktree and approve references without 
   }
 });
 
+test("a blocked code review can be fixed on the same branch and requires a fresh verdict", { timeout: 60_000 }, async () => {
+  const issue = "Numeric strings are concatenated instead of added.";
+  const blocked = { verdict: "request_changes", summary: issue,
+    findings: [{ severity: "blocker", file: "src/add.js", line: 1, issue }] };
+  const approve = { verdict: "approve", summary: "Numeric strings add correctly.", findings: [] };
+  let sourceBase = "";
+  const { manager } = await makeManager([
+    (req) => writeFiles(req.cwd, { "src/add.js": "export const add = (a, b) => a + b;\n", "test/add.test.js": UNIT_TEST }),
+    () => ({ structured: blocked }),
+    () => ({ summary: "The usual project tests are passing." }),
+    () => ({ structured: blocked }),
+    () => ({ structured: { assignments: [{ role: "backend", task: "Handle the branch request." }] } }),
+    () => ({ summary: "The branch request does not change any files." }),
+    () => ({ summary: "The branch request still does not change any files." }),
+    (req) => {
+      assert.match(req.prompt, /Outstanding code review findings/);
+      return { structured: { assignments: [{ role: "backend", task: "Handle numeric strings." }] } };
+    },
+    (req) => {
+      assert.match(req.prompt, /Numeric strings are concatenated/);
+      writeFiles(req.cwd, { "src/add.js": "export const add = (a, b) => Number(a) + Number(b);\n" });
+    },
+    (req) => {
+      assert.equal(req.role.name, "reviewer");
+      assert.equal(req.resumeSessionId, undefined);
+      assert.ok(req.prompt.includes(`git diff ${sourceBase.slice(0, 12)}..HEAD`));
+      assert.match(req.prompt, /Numeric strings are concatenated/);
+      return { structured: approve };
+    },
+  ]);
+  try {
+    const id = manager.start({ target: "t0", kind: "feature", request: "Add numeric input", crew: ["review"], checkpoints: ["review"] });
+    const review = await nextItem(manager, (item) => item.runId === id && item.stage === "review");
+    manager.answer(review.id, { kind: "checkpoint", action: "continue" });
+    const recheck = await nextItem(manager, (item) => item.runId === id && item.stage === "review-recheck");
+    assert.ok(recheck.kind === "checkpoint" && recheck.checkpoint.canContinue);
+    manager.answer(recheck.id, { kind: "checkpoint", action: "continue" });
+    const source = await manager.whenDone(id);
+    assert.ok(source);
+    sourceBase = source.baseSha;
+    assert.equal(source.status, "failed");
+    assert.equal((await manager.result(id)).canGiveFeedback, true);
+
+    const cleanupId = await manager.startFollowUp(id, { message: "Rename and squash the branch" });
+    assert.equal((await manager.whenDone(cleanupId))?.status, "failed");
+    assert.equal((await manager.result(cleanupId)).canPrepareBranch, false);
+
+    const revisionId = await manager.startFollowUp(cleanupId, { message: "Fix the review finding" });
+    const confirmed = await nextItem(manager, (item) => item.runId === revisionId && item.stage === "review-recheck");
+    assert.ok(confirmed.kind === "checkpoint" && confirmed.checkpoint.outcome === "passed");
+    manager.answer(confirmed.id, { kind: "checkpoint", action: "continue" });
+    const revision = await manager.whenDone(revisionId);
+    assert.equal(revision?.status, "passed", revision?.error ?? "revision did not pass");
+    assert.equal(revision?.branch, source.branch);
+    assert.equal(revision?.stages.at(-1)?.name, "review-recheck");
+  } finally {
+    await manager.shutdown();
+  }
+});
+
 test("feedback retrieves references and routes through a read-only orchestrator on either provider", { timeout: 45_000 }, async (t) => {
   const { git } = await import("../src/exec.ts");
   const { commitAll } = await import("../src/worktree.ts");
@@ -2367,12 +2427,13 @@ test("a Git-only revision can review and create a verified squashed branch from 
   const { git } = await import("../src/exec.ts");
   const plan: Step = () => ({ structured: { assignments: [{ role: "backend", task: "Handle the feedback" }] } });
   const noEdits: Step = () => ({ summary: "This request changes Git history." });
-  const { manager, config } = await makeManager([fix, plan,
-    (req) => writeFiles(req.cwd, { "notes.md": "Portfolio notes.\n" }), plan, noEdits, noEdits,
+  const approve: Step = () => ({ structured: { verdict: "approve", summary: "Approved", findings: [] } });
+  const { manager, config } = await makeManager([fix, approve, plan,
+    (req) => writeFiles(req.cwd, { "notes.md": "Portfolio notes.\n" }), approve, plan, noEdits, noEdits,
   ]);
   const server = await startUiServer({ manager, config });
   const headers = { "x-shipyard-token": server.token };
-  const sourceId = manager.start({ target: "t0", kind: "feature", request: "Prepare the portfolio", crew: [], checkpoints: [] });
+  const sourceId = manager.start({ target: "t0", kind: "feature", request: "Prepare the portfolio", crew: ["review"], checkpoints: [] });
   try {
     const source = await manager.whenDone(sourceId);
     assert.ok(source?.status === "passed");

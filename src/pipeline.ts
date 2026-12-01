@@ -67,7 +67,7 @@ class BudgetReachedError extends Error {
 class RunStoppedError extends Error {}
 
 /** Every stage, in the order a run goes through them. */
-export const STAGES = ["triage", "plan", "implement", "design", "review", "revise", "security", "security-recheck", "harden", "e2e", "repair", "docs", "release", "cloud-release"] as const;
+export const STAGES = ["triage", "plan", "implement", "design", "review", "revise", "security", "security-recheck", "harden", "e2e", "repair", "review-recheck", "docs", "release", "cloud-release"] as const;
 export type StageName = (typeof STAGES)[number] | "reference" | "orchestrate" | RevisionSpecialist;
 
 const REVISION_SPECIALISTS = {
@@ -297,7 +297,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
   const triager = crew.has("triage") ? requireRole(deps.roles, "bug-triager") : undefined;
   const planner = crew.has("plan") ? requireRole(deps.roles, "planner") : undefined;
   const designer = crew.has("design") ? requireRole(deps.roles, "ui-ux") : undefined;
-  const reviewer = crew.has("review") ? requireRole(deps.roles, "reviewer") : undefined;
+  const reviewer = crew.has("review") || followUp?.review ? requireRole(deps.roles, "reviewer") : undefined;
   const auditor = crew.has("security") ? requireRole(deps.roles, "security-auditor") : undefined;
   const docsWriter = crew.has("docs") ? requireRole(deps.roles, "docs-writer") : undefined;
   const releaser = crew.has("release") ? requireRole(deps.roles, "release-manager") : undefined;
@@ -400,6 +400,28 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
     deps.store.save(run);
   };
 
+  const codeReview = (role: Role, prompt: string, name: "review" | "review-recheck"): StageSpec => ({
+    name, role, lane: "none", readOnly: true, prompt, gates: [], maxAttempts: 1,
+    failureContinues: true,
+    outputSchema: REVIEW_SCHEMA as unknown as Record<string, unknown>,
+    judge: (r) => {
+      if (!isReviewVerdict(r.structured)) return { passed: false, summary: r.summary || "The reviewer returned no verdict." };
+      const verdict = r.structured;
+      const blocking = blockingFindings(verdict);
+      return { passed: verdict.verdict === "approve" && blocking.length === 0, summary: formatFindings(verdict),
+        output: verdict, feedback: blocking.length ? revisePrompt(verdict) : undefined };
+    },
+  });
+
+  const recheckCode = async (role: Role, prompt: string): Promise<RunStatus | undefined> => {
+    const outcome = await runStage(codeReview(role, prompt, "review-recheck"), run, deps);
+    if (outcome.stopped) return "stopped";
+    if (!outcome.passed) {
+      run.error = outcome.summary || "The code review needs a verdict on the corrected changes.";
+      return "failed";
+    }
+  };
+
   try {
     if (target.checksDocker) await requireDockerChecks(deps.control?.stopSignal);
     const missingReferences = missingReferencePermissions(request, referenceUrls);
@@ -455,11 +477,13 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
     ]);
     if (signal?.aborted) return finish("stopped");
     if (orchestrator && followUp) {
+      const outstanding = followUp.review?.findings;
+      const revisionRequest = outstanding ? `${request}\n\nOutstanding code review findings:\n${outstanding}` : request;
       const specialists = (Object.keys(REVISION_SPECIALISTS) as RevisionSpecialist[])
         .filter((role) => deps.roles.has(role) && (role !== "e2e-tester" || target.e2e));
       const routed = await runStage({
         name: "orchestrate", role: orchestrator, lane: "none", readOnly: true, gates: [], maxAttempts,
-        prompt: orchestrationPrompt(request, target, followUp.brief, specialists.map((role) => requireRole(deps.roles, role))),
+        prompt: orchestrationPrompt(revisionRequest, target, followUp.brief, specialists.map((role) => requireRole(deps.roles, role))),
         outputSchema: orchestrationSchema(specialists),
         judge: (result) => {
           const assignments = readAssignments(result.structured, specialists);
@@ -482,7 +506,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
         const saved = resume?.stages.find((stage) => stage.name === role);
         const spec: StageSpec = {
           name: role, role: requireRole(deps.roles, role), lane: REVISION_SPECIALISTS[role], maxAttempts,
-          prompt: specialistPrompt(request, target, followUp.brief, task), gates,
+          prompt: specialistPrompt(revisionRequest, target, followUp.brief, task), gates,
           browserCheck: target.browserCheck && role === browserRole,
           allowNoChanges: role === "docs-writer" || role === "dependency-updater",
         };
@@ -515,6 +539,10 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
         if (outcome.stopped) return finish("stopped");
         if (!outcome.passed) return finish("failed");
         await commit(outcome);
+      }
+      if (reviewer && followUp.review) {
+        const blocked = await recheckCode(reviewer, reviewPrompt(kind, revisionRequest, followUp.review.baseSha, followUp.brief));
+        if (blocked) return finish(blocked);
       }
       return finish("passed");
     }
@@ -623,23 +651,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
     }
 
     // Independent reviewers can inspect the same committed change from isolated snapshots.
-    const reviewSpec: StageSpec | undefined = reviewer && {
-      name: "review",
-      role: reviewer,
-      lane: "none",
-      readOnly: true,
-      prompt: reviewPrompt(kind, request, baseSha, plan),
-      gates: [],
-      maxAttempts: 1,
-      failureContinues: true,
-      outputSchema: REVIEW_SCHEMA as unknown as Record<string, unknown>,
-      judge: (r) => {
-        if (!isReviewVerdict(r.structured)) return { passed: false, summary: r.summary || "The reviewer returned no verdict." };
-        const verdict = r.structured;
-        const blocking = blockingFindings(verdict);
-        return { passed: blocking.length === 0, summary: formatFindings(verdict), output: verdict, feedback: blocking.length ? revisePrompt(verdict) : undefined };
-      },
-    };
+    const reviewSpec = reviewer && codeReview(reviewer, reviewPrompt(kind, request, baseSha, plan), "review");
     const auditSpec: StageSpec | undefined = auditor && {
       name: "security",
       role: auditor,
@@ -669,6 +681,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
       [parallelReview, parallelAudit] = await runParallelReviews([reviewSpec, auditSpec], run, deps);
     }
     let revisionCommit: string | undefined;
+    let reviewCorrection: { findings: string; summary: string } | undefined;
     if (reviewSpec) {
       const review = parallelReview ?? await runStage(reviewSpec, run, deps);
       if (review.stopped) return finish("stopped");
@@ -699,6 +712,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
         await commit(revise);
         revisionCommit = revise.record.commit;
         implementerSession = revise.session ?? implementerSession;
+        reviewCorrection = { findings: review.summary, summary: revise.summary };
       }
     }
 
@@ -782,6 +796,17 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
       } else if (!e2e.passed) {
         return finish("failed");
       }
+    }
+
+    // Independently verify the corrected code, even when the implementer only explained a disagreement.
+    if (reviewer && reviewSpec && (reviewCorrection || run.stages.some(({ name, commit }) =>
+      commit && (name === "harden" || name === "e2e" || name === "repair")))) {
+      const blocked = await recheckCode(reviewer, [
+        reviewSpec.prompt,
+        "This is the code review after corrections and test changes.",
+        reviewCorrection && `<previous-findings>\n${reviewCorrection.findings}\n</previous-findings>\n\n<correction-summary>\n${reviewCorrection.summary}\n</correction-summary>`,
+      ].filter(Boolean).join("\n\n"));
+      if (blocked) return finish(blocked);
     }
 
     // 5. Docs: bring the README, changelog and docs in line with the change.
@@ -1239,7 +1264,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     if (judgement?.summary !== undefined) summary = judgement.summary;
     if (judgement?.output !== undefined) output = judgement.output;
     const judgeFailed = judgement !== undefined && !judgement.passed;
-    if (judgement) log(`    ${judgement.passed ? "✓" : "✗"} ${spec.name === "review" ? "review verdict" : "check"}`);
+    if (judgement) log(`    ${judgement.passed ? "✓" : "✗"} ${["review", "review-recheck"].includes(spec.name) ? "review verdict" : "check"}`);
     const passed = !noChanges && !failed && !judgeFailed;
 
     const record: AttemptRecord = {
@@ -1311,7 +1336,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
       return done("stopped");
     }
     if (decision.action === "continue") {
-      log(passed ? `    ✓ approved` : `    → continuing past the failure`);
+      log(passed ? `    ✓ approved` : spec.name === "review-recheck" ? `    ■ unresolved code review` : `    → continuing past the failure`);
       return done(passed ? "passed" : "failed");
     }
     log(`    ↻ feedback sent to ${spec.role.name}`);

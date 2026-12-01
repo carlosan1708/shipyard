@@ -133,6 +133,7 @@ export interface RunFollowUp {
   baseSha: string;
   orchestrated?: true;
   attachments?: FeedbackAttachment[];
+  review?: { baseSha: string; findings?: string };
 }
 
 export interface RunRecord {

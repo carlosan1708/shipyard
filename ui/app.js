@@ -7,6 +7,7 @@ const STAGE_ROLE = {
   plan: "planner",
   design: "ui-ux",
   review: "reviewer",
+  "review-recheck": "reviewer",
   security: "security-auditor",
   "security-recheck": "security-auditor",
   e2e: "e2e-tester",
@@ -16,7 +17,7 @@ const STAGE_ROLE = {
 };
 /** implement, revise, harden and repair belong to the run's implementer. */
 const stageRole = (name, run) => STAGE_ROLE[name] ?? run?.implementer ?? "backend";
-const PIPELINE_ORDER = ["triage", "plan", "implement", "design", "review", "revise", "security", "security-recheck", "harden", "e2e", "repair", "docs", "release", "cloud-release"];
+const PIPELINE_ORDER = ["triage", "plan", "implement", "design", "review", "revise", "security", "security-recheck", "harden", "e2e", "repair", "review-recheck", "docs", "release", "cloud-release"];
 const roleLabel = (role) => ({ orchestrator: "Orchestrator", "ui-ux": "UI/UX specialist", "dependency-updater": "Dependency updater", "docs-writer": "Docs writer", "e2e-tester": "E2E tester" })[role] ?? role;
 const KIND_LABEL = { feature: "Feature", bug: "Bug fix", deps: "Dependency update" };
 const KIND_SHORT = { feature: "ship", bug: "fix", deps: "deps" };
@@ -1165,6 +1166,16 @@ function runSummary(run, result) {
   if (result.error) return { ...summary, next: "Open this run again to reload its result." };
   const offer = (label, command, next) => ({ ...summary, next, action: { label, command } });
   if (result.budgetPause) return offer("Review budget", "Increase budget", "Review a new budget before continuing.");
+  const finalReview = run.stages.at(-1);
+  if (status === "failed" && finalReview?.name === "review-recheck" && finalReview.status === "failed") {
+    const finding = finalReview.attempts.at(-1)?.output?.findings?.find(({ severity }) => severity === "blocker" || severity === "major");
+    return {
+      ...summary, heading: "Code review needs attention",
+      description: finding?.issue ?? "The reviewer could not confirm the corrected code.",
+      action: { label: "Review findings", reviewChanges: true },
+      reviewFeedback: result.canGiveFeedback && finding ? `Address the blocking code review findings. ${finding.issue}` : undefined,
+    };
+  }
   if (state.verificationPending.has(run.id) || result.savedEditsCheck === "checking") {
     return { ...summary, next: "Shipyard will show the result when the checks finish." };
   }
@@ -1227,6 +1238,7 @@ function renderChatRunUpdate(run, summary) {
     action?.href ? h("a", { class: "btn btn-primary btn-sm", href: action.href, target: "_blank", rel: "noopener noreferrer", text: action.label }) :
       action && !action.decisionId ? chatButton(action.label, () => useRunUpdateAction(run, action),
         { class: "btn btn-primary btn-sm" }) : null,
+    summary.reviewFeedback ? chatButton("Fix review findings", () => openFeedback(run, summary.reviewFeedback)) : null,
   ].filter(Boolean) : []));
   if (focus) region.querySelector("h2")?.focus({ preventScroll: true });
   if (summary && following && region === region.parentElement.lastElementChild) region.scrollIntoView({ block: "nearest" });
@@ -1234,6 +1246,13 @@ function renderChatRunUpdate(run, summary) {
 
 async function useRunUpdateAction(run, action) {
   if (run.id !== chat.runId) return;
+  if (action.reviewChanges) {
+    state.runDetailsOpen = true;
+    state.open.set(`${run.id}:technical`, true);
+    renderDetail();
+    ($("run-handoff") ?? $("detail").querySelector(".run-technical > summary"))?.focus();
+    return;
+  }
   if (action.runId) {
     if (await select(action.runId)) {
       renderChatControls();
@@ -1594,13 +1613,14 @@ function renderPipeline(run, assignments) {
     if (name === "e2e") return crew.has("e2e") && targetHasE2E(run);
     if (name === "repair") return running && crew.has("e2e") && crew.has("repair") && targetHasE2E(run);
     if (name === "revise") return running && crew.has("review");
+    if (name === "review-recheck") return running && crew.has("review");
     if (name === "security-recheck") return running && run.parallelReviews && crew.has("security");
     if (name === "harden") return running && crew.has("security");
     return crew.has(name);
   };
   const orchestrated = run.followUp?.orchestrated;
   const names = orchestrated ? ["orchestrate", ...assignments.map(({ role }) => role)] : executionOrder(PIPELINE_ORDER.filter(show), reviewsOverlap(run));
-  const conditional = { repair: "only if E2E fails", revise: "only if review asks for changes", "security-recheck": "only if review fixes change the code", harden: "only if the audit requires fixes" };
+  const conditional = { repair: "only if E2E fails", revise: "only if review asks for changes", "review-recheck": "after corrections", "security-recheck": "only if review fixes change the code", harden: "only if the audit requires fixes" };
 
   names.forEach((name, i) => {
     const stage = done.get(name);
@@ -2082,12 +2102,13 @@ function checkpointBody(item, send) {
   const c = item.checkpoint;
   const accessBlocked = checkpointAccessBlocked(item);
   const run = state.runs.get(item.runId);
-  const readOnly = ["plan", "review", "security", "cloud-release"].includes(c.stage);
+  const codeReview = c.stage === "review" || c.stage === "review-recheck";
+  const readOnly = codeReview || ["plan", "security", "security-recheck", "cloud-release"].includes(c.stage);
   const title =
     accessBlocked ? "Worktree access blocked" :
     c.stage === "plan"
       ? c.outcome === "passed" ? "The plan is ready" : "The planner hasn't produced a plan yet"
-      : c.stage === "review"
+      : codeReview
         ? c.outcome === "passed" ? "The reviewer approved the change" : "The reviewer requested changes"
         : c.stage === "cloud-release"
           ? c.outcome === "passed" ? "The Cloud Run release plan is ready" : "The Cloud Run release plan needs attention"
@@ -2166,7 +2187,9 @@ function checkpointBody(item, send) {
       h(
         "button",
         { type: "button", class: "btn btn-primary btn-sm", onclick: () => send({ kind: "checkpoint", action: "continue" }) },
-        c.outcome === "passed" ? ({ plan: "Approve the plan", triage: "Approve expected behavior" }[c.stage] ?? "Approve") : ["review", "security", "security-recheck"].includes(c.stage) ? "Send findings to the implementer" : "Send failure to the implementer",
+        c.outcome === "passed" ? ({ plan: "Approve the plan", triage: "Approve expected behavior" }[c.stage] ?? "Approve") :
+          c.stage === "review-recheck" ? "Keep run blocked" :
+            ["review", "security", "security-recheck"].includes(c.stage) ? "Send findings to the implementer" : "Send failure to the implementer",
       ),
     );
   }
@@ -4152,8 +4175,8 @@ const chat = { id: crypto.randomUUID(), messages: [], removed: [], files: [], ta
   booting: true, savedMessages: new Set(), drafts: new Map(), revisionMode: null, revisionDraft: null, runAction: null };
 const chatButton = (text, action, options = {}) => h("button", { type: "button", class: "btn btn-sm", text, onclick: action, ...options });
 const chatStageLabel = (stage, role) => ({ implement: role === "dependency-updater" ? "Dependency updater" : "Implementer",
-  revise: "Revision if requested", "security-recheck": "Security recheck after code changes", harden: "Security fixes if needed", repair: "Repair if E2E fails" })[stage] ?? roleLabel(role);
-const conditionalChatStages = new Set(["revise", "security-recheck", "harden", "repair"]);
+  revise: "Revision if requested", "review-recheck": "Code review after corrections", "security-recheck": "Security recheck after code changes", harden: "Security fixes if needed", repair: "Repair if E2E fails" })[stage] ?? roleLabel(role);
+const conditionalChatStages = new Set(["revise", "review-recheck", "security-recheck", "harden", "repair"]);
 
 function reviewsOverlap(run) {
   if (!run.parallelReviews) return false;
@@ -4168,7 +4191,10 @@ function executionOrder(names, parallel) {
 
 function chatSequence({ kind, crew = [], implementer, parallelReviews }) {
   const stages = new Set(["implement", ...crew]);
-  if (stages.has("review")) stages.add("revise");
+  if (stages.has("review")) {
+    stages.add("revise");
+    stages.add("review-recheck");
+  }
   if (stages.has("security")) stages.add("harden");
   if (parallelReviews) stages.add("security-recheck");
   return executionOrder(PIPELINE_ORDER.filter((stage) => stages.has(stage)), parallelReviews).map((name) => ({ name,
