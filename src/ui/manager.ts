@@ -697,7 +697,7 @@ export class RunManager {
   }
 
   private canPrepareBranch(run: RunRecord): boolean {
-    return this.canGiveFeedback(run) && run.status === "failed" && Boolean(run.followUp) && !run.followUp?.review && !recoverableStage(run) &&
+    return this.canGiveFeedback(run) && run.status === "failed" && Boolean(run.followUp) && !run.followUp?.review?.findings && !recoverableStage(run) &&
       run.stages.at(-1)?.attempts.at(-1)?.noChanges === true && !run.stages.some((stage) => stage.commit) &&
       /\bsquash\b/i.test(run.request) && /\b(?:branch|commits?|history)\b/i.test(run.request);
   }

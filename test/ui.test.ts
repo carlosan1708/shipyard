@@ -2065,6 +2065,9 @@ test("a blocked code review can be fixed on the same branch and requires a fresh
     () => ({ structured: blocked }),
     () => ({ summary: "The usual project tests are passing." }),
     () => ({ structured: blocked }),
+    () => ({ structured: { assignments: [{ role: "backend", task: "Handle the branch request." }] } }),
+    () => ({ summary: "The branch request does not change any files." }),
+    () => ({ summary: "The branch request still does not change any files." }),
     (req) => {
       assert.match(req.prompt, /Outstanding code review findings/);
       return { structured: { assignments: [{ role: "backend", task: "Handle numeric strings." }] } };
@@ -2094,7 +2097,11 @@ test("a blocked code review can be fixed on the same branch and requires a fresh
     assert.equal(source.status, "failed");
     assert.equal((await manager.result(id)).canGiveFeedback, true);
 
-    const revisionId = await manager.startFollowUp(id, { message: "Fix the review finding" });
+    const cleanupId = await manager.startFollowUp(id, { message: "Rename and squash the branch" });
+    assert.equal((await manager.whenDone(cleanupId))?.status, "failed");
+    assert.equal((await manager.result(cleanupId)).canPrepareBranch, false);
+
+    const revisionId = await manager.startFollowUp(cleanupId, { message: "Fix the review finding" });
     const confirmed = await nextItem(manager, (item) => item.runId === revisionId && item.stage === "review-recheck");
     assert.ok(confirmed.kind === "checkpoint" && confirmed.checkpoint.outcome === "passed");
     manager.answer(confirmed.id, { kind: "checkpoint", action: "continue" });
@@ -2420,12 +2427,13 @@ test("a Git-only revision can review and create a verified squashed branch from 
   const { git } = await import("../src/exec.ts");
   const plan: Step = () => ({ structured: { assignments: [{ role: "backend", task: "Handle the feedback" }] } });
   const noEdits: Step = () => ({ summary: "This request changes Git history." });
-  const { manager, config } = await makeManager([fix, plan,
-    (req) => writeFiles(req.cwd, { "notes.md": "Portfolio notes.\n" }), plan, noEdits, noEdits,
+  const approve: Step = () => ({ structured: { verdict: "approve", summary: "Approved", findings: [] } });
+  const { manager, config } = await makeManager([fix, approve, plan,
+    (req) => writeFiles(req.cwd, { "notes.md": "Portfolio notes.\n" }), approve, plan, noEdits, noEdits,
   ]);
   const server = await startUiServer({ manager, config });
   const headers = { "x-shipyard-token": server.token };
-  const sourceId = manager.start({ target: "t0", kind: "feature", request: "Prepare the portfolio", crew: [], checkpoints: [] });
+  const sourceId = manager.start({ target: "t0", kind: "feature", request: "Prepare the portfolio", crew: ["review"], checkpoints: [] });
   try {
     const source = await manager.whenDone(sourceId);
     assert.ok(source?.status === "passed");
