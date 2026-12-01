@@ -1173,6 +1173,7 @@ function runSummary(run, result) {
       ...summary, heading: "Code review needs attention",
       description: finding?.issue ?? "The reviewer could not confirm the corrected code.",
       action: { label: "Review findings", reviewChanges: true },
+      reviewFeedback: result.canGiveFeedback && finding ? `Address the blocking code review findings. ${finding.issue}` : undefined,
     };
   }
   if (state.verificationPending.has(run.id) || result.savedEditsCheck === "checking") {
@@ -1237,6 +1238,7 @@ function renderChatRunUpdate(run, summary) {
     action?.href ? h("a", { class: "btn btn-primary btn-sm", href: action.href, target: "_blank", rel: "noopener noreferrer", text: action.label }) :
       action && !action.decisionId ? chatButton(action.label, () => useRunUpdateAction(run, action),
         { class: "btn btn-primary btn-sm" }) : null,
+    summary.reviewFeedback ? chatButton("Fix review findings", () => openFeedback(run, summary.reviewFeedback)) : null,
   ].filter(Boolean) : []));
   if (focus) region.querySelector("h2")?.focus({ preventScroll: true });
   if (summary && following && region === region.parentElement.lastElementChild) region.scrollIntoView({ block: "nearest" });
@@ -2100,12 +2102,13 @@ function checkpointBody(item, send) {
   const c = item.checkpoint;
   const accessBlocked = checkpointAccessBlocked(item);
   const run = state.runs.get(item.runId);
-  const readOnly = ["plan", "review", "security", "cloud-release"].includes(c.stage);
+  const codeReview = c.stage === "review" || c.stage === "review-recheck";
+  const readOnly = codeReview || ["plan", "security", "security-recheck", "cloud-release"].includes(c.stage);
   const title =
     accessBlocked ? "Worktree access blocked" :
     c.stage === "plan"
       ? c.outcome === "passed" ? "The plan is ready" : "The planner hasn't produced a plan yet"
-      : c.stage === "review"
+      : codeReview
         ? c.outcome === "passed" ? "The reviewer approved the change" : "The reviewer requested changes"
         : c.stage === "cloud-release"
           ? c.outcome === "passed" ? "The Cloud Run release plan is ready" : "The Cloud Run release plan needs attention"

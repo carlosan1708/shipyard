@@ -2054,6 +2054,51 @@ test("the handoff can verify a finished worktree and approve references without 
   }
 });
 
+test("a blocked code review can be fixed on the same branch and requires a fresh verdict", async () => {
+  const issue = "Numeric strings are concatenated instead of added.";
+  const blocked = { verdict: "request_changes", summary: issue,
+    findings: [{ severity: "blocker", file: "src/add.js", line: 1, issue }] };
+  const approve = { verdict: "approve", summary: "Numeric strings add correctly.", findings: [] };
+  let sourceBase = "";
+  const { manager } = await makeManager([
+    (req) => writeFiles(req.cwd, { "src/add.js": "export const add = (a, b) => a + b;\n", "test/add.test.js": UNIT_TEST }),
+    () => ({ structured: blocked }),
+    () => ({ summary: "The usual project tests are passing." }),
+    () => ({ structured: blocked }),
+    (req) => {
+      assert.match(req.prompt, /Outstanding code review findings/);
+      return { structured: { assignments: [{ role: "backend", task: "Handle numeric strings." }] } };
+    },
+    (req) => {
+      assert.match(req.prompt, /Numeric strings are concatenated/);
+      writeFiles(req.cwd, { "src/add.js": "export const add = (a, b) => Number(a) + Number(b);\n" });
+    },
+    (req) => {
+      assert.equal(req.role.name, "reviewer");
+      assert.equal(req.resumeSessionId, undefined);
+      assert.ok(req.prompt.includes(`git diff ${sourceBase.slice(0, 12)}..HEAD`));
+      assert.match(req.prompt, /Numeric strings are concatenated/);
+      return { structured: approve };
+    },
+  ]);
+  try {
+    const id = manager.start({ target: "t0", kind: "feature", request: "Add numeric input", crew: ["review"], checkpoints: [] });
+    const source = await manager.whenDone(id);
+    assert.ok(source);
+    sourceBase = source.baseSha;
+    assert.equal(source.status, "failed");
+    assert.equal((await manager.result(id)).canGiveFeedback, true);
+
+    const revisionId = await manager.startFollowUp(id, { message: "Fix the review finding" });
+    const revision = await manager.whenDone(revisionId);
+    assert.equal(revision?.status, "passed", revision?.error ?? "revision did not pass");
+    assert.equal(revision?.branch, source.branch);
+    assert.equal(revision?.stages.at(-1)?.name, "review-recheck");
+  } finally {
+    await manager.shutdown();
+  }
+});
+
 test("feedback retrieves references and routes through a read-only orchestrator on either provider", { timeout: 45_000 }, async (t) => {
   const { git } = await import("../src/exec.ts");
   const { commitAll } = await import("../src/worktree.ts");

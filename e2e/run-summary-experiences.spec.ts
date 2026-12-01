@@ -196,7 +196,7 @@ test("a stopped run shows resume as the next step without starting it", async ({
   expect(submissions).toEqual([`/api/runs/${stopped.id}/resume`]);
 });
 
-test("an unresolved code review shows its finding and opens the details", async ({ scenario, page }) => {
+test("an unresolved code review shows its finding and offers a correction", async ({ scenario, page }) => {
   const run = scenario.record("missing-application-index", "failed");
   const issue = "The Applied page query requires a composite Firestore index.";
   run.crew = ["review"];
@@ -211,7 +211,7 @@ test("an unresolved code review shows its finding and opens the details", async 
   }];
   scenario.save(run);
   await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({
-    json: { handoff: { fileCount: 1, uncommittedCount: 0, files: [] } },
+    json: { canGiveFeedback: true, handoff: { fileCount: 1, uncommittedCount: 0, files: [] } },
   }));
   await scenario.open(run.id);
   const { update, side } = openRunControls(page);
@@ -220,6 +220,9 @@ test("an unresolved code review shows its finding and opens the details", async 
   await expect(update.getByRole("button", { name: "Preview GitHub draft" })).toHaveCount(0);
   await update.getByRole("button", { name: "Review findings", exact: true }).click();
   await expect(side.getByRole("region", { name: "Run details" })).toBeVisible();
+  await update.getByRole("button", { name: "Fix review findings", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Review revision", exact: true })).toBeVisible();
+  await expect(page.locator("#chat-revision")).toContainText(issue);
 });
 
 test("an unchanged run explains no-op completion without urging the user to preview", async ({ scenario, page }) => {

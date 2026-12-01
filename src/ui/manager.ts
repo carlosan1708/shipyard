@@ -8,7 +8,7 @@ import { attachmentContext, parseFeedbackAttachments, resolveAttachments, writeF
 import { BROWSER_CHECK, checkBrowser } from "../browser-check.ts";
 import { DEPLOYMENT_LABELS, SHIPYARD_ROOT, WORKFLOW_DEPLOYMENT_PROVIDERS, isBudget, providerOptions, resolveProvider, validateRunOptions, type DeploymentProvider, type Provider, type RunEffort, type ShipyardConfig, type Target } from "../config.ts";
 import { addTargetToConfigFile, cloneRepo, defaultRepoRoots, findLocalRepos, inspectRepo, validateTargetName, type RepoInspection } from "../targets.ts";
-import { DEFAULT_DEPS_REQUEST } from "../prompts.ts";
+import { blockingFindings, DEFAULT_DEPS_REQUEST, isReviewVerdict } from "../prompts.ts";
 import {
   DEFAULT_CREW,
   IMPLEMENTERS,
@@ -422,6 +422,9 @@ export class RunManager {
 
     const id = makeRunId(request);
     const attachments = this.saveAttachments(id, req.attachments, true, req.chatAttachmentIds);
+    const checkpoints = new Set(req.checkpoints);
+    if (checkpoints.has("review")) checkpoints.add("review-recheck");
+    if (req.parallelReviews && checkpoints.has("security")) checkpoints.add("security-recheck");
     return this.startPipeline({
       target,
       kind: req.kind,
@@ -437,7 +440,7 @@ export class RunManager {
       referenceUrls,
       browserReferenceHelp: req.browserReferenceHelp,
       budgetUsd: req.budgetUsd,
-    }, req.parallelReviews && req.checkpoints.includes("security") ? [...req.checkpoints, "security-recheck"] : req.checkpoints, id);
+    }, [...checkpoints], id);
   }
 
   resume(runId: string, mode: "resume" | "recheck" | "fix" = "resume", budgetUsd?: unknown): void {
@@ -532,6 +535,10 @@ export class RunManager {
         });
         const id = makeRunId(message);
         const attachments = this.saveAttachments(id, input.attachments, true, input.chatAttachmentIds);
+        const originalReview = source.followUp?.review;
+        const findings = this.reviewBlocker(source) ?? (source.status !== "passed" ? originalReview?.findings : undefined);
+        const review = findings ? { baseSha: originalReview?.baseSha ?? source.baseSha, findings } :
+          originalReview || source.crew?.includes("review") ? { baseSha } : undefined;
         this.startPipeline({
           target, kind: "feature", request: message, provider, crew: [],
           browserAccess: browserAccess ?? run.browserAccess,
@@ -539,8 +546,8 @@ export class RunManager {
           browserReferenceHelp: browserReferenceHelp ?? true,
           sharedReferences,
           continueBranch: { ...source, baseSha, branchBaseSha: source.branchBaseSha ?? source.baseSha },
-          followUp: { runId, brief: run.followUp?.brief ?? run.request, baseSha, orchestrated: true, attachments },
-        }, [], id);
+          followUp: { runId, brief: run.followUp?.brief ?? run.request, baseSha, orchestrated: true, attachments, review },
+        }, review && source.checkpointStages?.includes("review-recheck") ? ["review-recheck"] : [], id);
         void this.whenDone(id).finally(release);
         return id;
       });
@@ -676,9 +683,16 @@ export class RunManager {
     return run as RunRecord & { kind: RunKind };
   }
 
+  private reviewBlocker(run: RunRecord): string | undefined {
+    const stage = run.stages.at(-1);
+    if (run.status !== "failed" || stage?.name !== "review-recheck" || stage.status !== "failed") return;
+    const attempt = stage.attempts.at(-1);
+    if (isReviewVerdict(attempt?.output) && blockingFindings(attempt.output).length) return attempt.summary;
+  }
+
   private canGiveFeedback(run: RunRecord): boolean {
     return Boolean(run.finishedAt && !run.cleanedUp && run.branch.startsWith("shipyard/") &&
-      (run.status === "passed" || (run.followUp && run.status !== "running")));
+      (run.status === "passed" || (run.followUp && run.status !== "running") || this.reviewBlocker(run)));
   }
 
   private canPrepareBranch(run: RunRecord): boolean {

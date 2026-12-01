@@ -101,6 +101,12 @@ test("the full crew: plan, implement, review, e2e, docs and release, each commit
     fix,
     () => ({ structured: approve, summary: "" }),
     e2e,
+    (req) => {
+      assert.equal(req.role.name, "reviewer");
+      assert.equal(req.resumeSessionId, undefined);
+      assert.ok(existsSync(join(req.cwd, "e2e/add.e2e.test.js")));
+      return { structured: approve };
+    },
     (req) => writeFiles(req.cwd, { "README.md": "# tiny\n\n`add(a, b)` adds numbers, also numeric strings.\n" }),
     (req) => {
       const pkg = JSON.parse(readFileSync(join(req.cwd, "package.json"), "utf8"));
@@ -117,6 +123,7 @@ test("the full crew: plan, implement, review, e2e, docs and release, each commit
     ["implement", "backend", "passed"],
     ["review", "reviewer", "passed"],
     ["e2e", "e2e-tester", "passed"],
+    ["review-recheck", "reviewer", "passed"],
     ["docs", "docs-writer", "passed"],
     ["release", "release-manager", "passed"],
   ]);
@@ -179,6 +186,8 @@ test("a missing application index stays blocked until an independent reviewer ve
   const reviewIndex = async (req: Parameters<Step>[0]) => {
     assert.equal(req.role.name, "reviewer");
     assert.equal(req.resumeSessionId, undefined);
+    assert.match(req.role.prompt, /required indexes/);
+    assert.match(req.role.prompt, /replace the backend or call that could fail/);
     const result = await runHidden(task, req.cwd);
     return { structured: result.code === 0 ? approve : {
       verdict: "request_changes", summary: missingIndex,
