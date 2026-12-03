@@ -28,7 +28,7 @@ macOS project checks that honor `CHROME_PATH` can use Shipyard’s launcher for 
 
 ### Project checks in Docker
 
-Set `checksDocker` on a target to run its configured `test` and `e2e` commands in Linux containers, including when Shipyard verifies a branch for publication. Start a local Docker daemon in Linux container mode. An image with `/bin/sh` and the project's tools is required. Choose an image with the matching browser installed if your `e2e` command needs one.
+Set `checksDocker` on a target to run its configured `test` and `e2e` commands in Linux containers, including when Shipyard verifies a branch for publication. The dashboard checks Docker when it opens and offers to start Docker Desktop when available. The project checks require a Linux Docker engine and an image with `/bin/sh` and the project's tools. Choose an image with the matching browser installed if your `e2e` command needs one.
 
 ```yaml
 targets:

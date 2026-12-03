@@ -86,6 +86,7 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+const dockerSetup = { status: null, checking: null, starting: false, error: "" };
 
 // ── DOM helper ───────────────────────────────────────────
 
@@ -459,6 +460,7 @@ async function loadState() {
   state.codexEfforts = s.codexEfforts;
   state.roles = s.roles;
   state.targets = s.targets;
+  if (!dockerSetup.status) void refreshDockerReadiness();
   if (state.config.canAddTargets) void refreshLocalRepos();
   state.runs = new Map(s.runs.map((r) => [r.id, r]));
   state.results.clear();
@@ -474,6 +476,60 @@ async function loadState() {
   schedule();
   if (state.selected) loadEvents(state.selected);
   if ($("reference-handoff-dialog").open) void refreshReferenceHandoff();
+}
+
+function renderDockerReadiness() {
+  const { status, checking, starting, error } = dockerSetup;
+  const panel = $("docker-readiness");
+  panel.hidden = !status || status.state === "not-required" || status.state === "ready" && !starting;
+  if (panel.hidden) return;
+  const project = status.targets.length === 1 ? status.targets[0] : `${status.targets.length} configured projects`;
+  $("docker-title").textContent = starting ? "Starting Docker Desktop" : status.state === "missing" ? "Docker needs to be installed" :
+    status.state === "windows" ? "Docker needs Linux containers" : "Docker is unavailable";
+  $("docker-detail").textContent = error || (starting ? "Waiting for the Linux engine to become ready." :
+    status.state === "windows" ? `Switch to a Linux engine to run checks for ${project}.` :
+      status.state === "missing" ? `Install Docker to run checks for ${project}.` : `Start Docker to run checks for ${project}.`);
+  $("docker-start").hidden = !status.canStartDesktop && !starting;
+  $("docker-start").disabled = Boolean(checking || starting);
+  $("docker-install").hidden = status.state !== "missing";
+  $("docker-recheck").disabled = Boolean(checking || starting);
+}
+
+function refreshDockerReadiness() {
+  if (dockerSetup.checking) return dockerSetup.checking;
+  dockerSetup.checking = api("/api/docker").then((status) => {
+    dockerSetup.status = status;
+    if (status.state === "ready") dockerSetup.error = "";
+    return status;
+  }).catch(() => null).finally(() => {
+    dockerSetup.checking = null;
+    renderDockerReadiness();
+  });
+  renderDockerReadiness();
+  return dockerSetup.checking;
+}
+
+async function startDockerFromDashboard() {
+  if (dockerSetup.starting) return;
+  dockerSetup.starting = true;
+  dockerSetup.error = "";
+  renderDockerReadiness();
+  try {
+    await api("/api/docker", { method: "POST" });
+    const deadline = Date.now() + 90_000;
+    do {
+      const status = await refreshDockerReadiness();
+      if (status?.state === "ready") { toast("Docker is ready for project checks."); return; }
+      if (status?.state === "windows" || status?.state === "not-required") return;
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    } while (Date.now() < deadline);
+    dockerSetup.error = "Docker is taking longer to start. Check Docker Desktop, then try again.";
+  } catch (error) {
+    dockerSetup.error = error.message;
+  } finally {
+    dockerSetup.starting = false;
+    renderDockerReadiness();
+  }
 }
 
 async function readAttachments(input) {
@@ -660,6 +716,7 @@ function connect() {
   });
   on("targets", ({ targets }) => {
     state.targets = targets;
+    void refreshDockerReadiness();
     if (state.config?.canAddTargets) void refreshLocalRepos();
     if ($("new-run-dialog").open) {
       fillTargets();
@@ -5072,6 +5129,17 @@ function wireChat() {
 
 async function main() {
   $("new-run").addEventListener("click", openNewRun);
+  $("docker-start").addEventListener("click", startDockerFromDashboard);
+  $("docker-recheck").addEventListener("click", async () => {
+    dockerSetup.error = "";
+    const status = await refreshDockerReadiness();
+    if (!status) dockerSetup.error = "Could not check Docker. Try again.";
+    else if (status.state === "ready") toast("Docker is ready for project checks.");
+    renderDockerReadiness();
+  });
+  window.addEventListener("focus", () => {
+    if (state.config && !dockerSetup.starting) void refreshDockerReadiness();
+  });
   $("inbox-toggle").addEventListener("click", () => ($("inbox").classList.contains("open") ? closeInboxDrawer() : openInboxDrawer()));
   $("inbox-close").addEventListener("click", closeInboxDrawer);
   $("notifications-enable").addEventListener("click", async () => {

@@ -12,6 +12,7 @@ const workspace = "/shipyard-workspace";
 const diagnosticLimit = 96_000;
 const gitFiles = promisify(execFile);
 export const DOCKER_CHECK_ERROR = "Could not run the project check in Docker:";
+const missingDocker = "Docker CLI was not found. Install and start Docker with Linux containers, then retry.";
 
 export type DockerCommand = (args: string[], options: { timeoutMs: number; signal?: AbortSignal }) =>
   Promise<{ code: number; output: string; timedOut: boolean }>;
@@ -24,7 +25,7 @@ const docker: DockerCommand = (args, { timeoutMs, signal }) => new Promise((reso
   child.stdout?.setEncoding("utf8").on("data", capture);
   child.stderr?.setEncoding("utf8").on("data", capture);
   child.on("error", (error: NodeJS.ErrnoException) => capture(error.code === "ENOENT" ?
-    "Docker CLI was not found. Install and start Docker with Linux containers, then retry." : error.message));
+    missingDocker : error.message));
   const stop = () => { child.kill("SIGKILL"); };
   const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
   signal?.addEventListener("abort", stop, { once: true });
@@ -36,13 +37,33 @@ const docker: DockerCommand = (args, { timeoutMs, signal }) => new Promise((reso
   });
 });
 
+async function dockerEngine(signal?: AbortSignal, runDocker: DockerCommand = docker) {
+  signal?.throwIfAborted();
+  const result = await runDocker(["info", "--format", "{{.OSType}}"], { timeoutMs: 10_000, signal });
+  signal?.throwIfAborted();
+  const output = result.output.trim();
+  const lines = output.split(/\r?\n/).map((line) => line.trim());
+  const responded = result.code === 0 && !result.timedOut;
+  const state = responded && lines.includes("linux") ? "ready" : responded && lines.includes("windows") ? "windows" :
+    output === missingDocker ? "missing" : "unavailable";
+  return { state, reason: result.timedOut ? "Docker did not respond." : output } as const;
+}
+
 export async function requireDockerChecks(signal?: AbortSignal): Promise<void> {
-  signal?.throwIfAborted();
-  const result = await docker(["info", "--format", "{{.OSType}}"], { timeoutMs: 10_000, signal });
-  signal?.throwIfAborted();
-  if (result.code === 0 && !result.timedOut && result.output.trim().split(/\r?\n/).includes("linux")) return;
-  const reason = result.timedOut ? "Docker did not respond." : result.output.trim();
-  throw new Error(`${DOCKER_CHECK_ERROR} Start Docker with Linux containers. ${reason}`.trim());
+  const { state, reason } = await dockerEngine(signal);
+  if (state !== "ready") throw new Error(`${DOCKER_CHECK_ERROR} Start Docker with Linux containers. ${reason}`.trim());
+}
+
+export async function dockerReadiness(runDocker: DockerCommand = docker) {
+  const { state } = await dockerEngine(undefined, runDocker);
+  if (state !== "unavailable") return { state, canStartDesktop: false };
+  const desktop = await runDocker(["desktop", "version"], { timeoutMs: 4_000 });
+  return { state, canStartDesktop: desktop.code === 0 && !desktop.timedOut };
+}
+
+export async function startDockerDesktop(runDocker: DockerCommand = docker): Promise<boolean> {
+  const result = await runDocker(["desktop", "start", "--detach"], { timeoutMs: 12_000 });
+  return result.code === 0 && !result.timedOut;
 }
 
 function inside(parent: string, child: string): boolean {

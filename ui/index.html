@@ -28,6 +28,18 @@
       </div>
     </header>
 
+    <section class="docker-readiness" id="docker-readiness" aria-label="Docker setup" hidden>
+      <div role="status">
+        <strong id="docker-title"></strong>
+        <p id="docker-detail"></p>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn btn-primary btn-sm" id="docker-start">Start Docker Desktop</button>
+        <a class="btn btn-sm" id="docker-install" href="https://docs.docker.com/get-docker/" target="_blank" rel="noopener noreferrer">Install Docker</a>
+        <button type="button" class="btn btn-sm" id="docker-recheck">Check again</button>
+      </div>
+    </section>
+
     <div class="layout">
       <aside class="col runs-col" aria-label="Runs">
         <section class="chat-history" aria-labelledby="chat-history-title">

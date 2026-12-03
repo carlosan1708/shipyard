@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { ATTACHMENT_REQUEST_LIMIT } from "../attachments.ts";
 import { dirname, join } from "node:path";
 import { CODEX_EFFORTS, EFFORTS, SHIPYARD_ROOT, type ShipyardConfig } from "../config.ts";
+import { dockerReadiness, startDockerDesktop, type DockerCommand } from "../docker-check.ts";
 import { IMPLEMENTERS, OPTIONAL_STAGES, STAGES } from "../pipeline.ts";
 import { CHAT_LIMIT, ChatProviderError } from "./chat.ts";
 import { CHAT_HISTORY_LIMIT, ChatHistoryInputError } from "./chat-history.ts";
@@ -28,6 +29,7 @@ export interface UiServerOptions {
   demo?: boolean;
   uiDir?: string;
   revision?: string;
+  dockerCommand?: DockerCommand;
 }
 
 export interface UiServer {
@@ -67,6 +69,8 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
   const assets = new Map(Object.entries(STATIC).map(([path, { file, type }]) =>
     [path, { type, content: readFileSync(join(uiDir, file)) }] as const));
   const clients = new Set<http.ServerResponse>();
+  let dockerProbe: ReturnType<typeof dockerReadiness> | undefined;
+  let dockerStarting: Promise<boolean> | undefined;
   let port = 0;
 
   const broadcast = (message: LiveMessage) => {
@@ -114,6 +118,19 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
 
       const asset = assets.get(url.pathname);
       if (req.method === "GET" && asset) return sendAsset(res, asset);
+
+      if (url.pathname === "/api/docker" && (req.method === "GET" || req.method === "POST")) {
+        const targets = opts.manager.targets().filter(({ checksDocker }) => checksDocker).map(({ name }) => name);
+        if (req.method === "GET") {
+          if (!targets.length) return json(res, 200, { state: "not-required", targets });
+          dockerProbe ??= dockerReadiness(opts.dockerCommand).finally(() => { dockerProbe = undefined; });
+          return json(res, 200, { ...await dockerProbe, targets });
+        }
+        if (!targets.length) throw new UserError("None of the configured projects need Docker for their checks.");
+        dockerStarting ??= startDockerDesktop(opts.dockerCommand).finally(() => { dockerStarting = undefined; });
+        if (!await dockerStarting) throw new UserError("Could not start Docker Desktop. Open Docker Desktop, then check again.");
+        return json(res, 202, { accepted: true });
+      }
 
       if (req.method === "GET" && url.pathname === "/api/state") {
         return json(res, 200, {
