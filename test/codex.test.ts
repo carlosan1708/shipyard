@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { cpSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
@@ -218,25 +218,21 @@ targets:
   await assert.rejects(cli("ship", "demo", "FAKE_BUILD", "--model=codex-test", "--provider=claude"), /Unknown model "codex-test" for claude/);
   await assert.rejects(cli("ship", "demo", "FAKE_BUILD", "--budget=2", "--provider=codex"), /Dollar budgets are only supported for Claude/);
   const { stdout } = await cli("ship", "demo", "FAKE_BUILD", "--model=codex-test", "--effort=xhigh", "--provider=codex", "--crew=review,e2e");
-  assert.match(stdout, /✓ passed.*366 input \/ 102 output tokens/);
+  assert.match(stdout, /✓ passed.*488 input \/ 136 output tokens/);
 
   const store = new RunStore(join(root, "runs"));
   const [run] = store.list();
   assert.equal(run?.provider, "codex");
   assert.equal(run?.totals.costUsd, null);
   assert.equal(run?.model, "codex-test");
-  assert.deepEqual(run?.stages.map((stage) => stage.name), ["implement", "review", "e2e"]);
+  store.close();
+  assert.deepEqual(run?.stages.map((stage) => stage.name), ["implement", "review", "e2e", "review-recheck"]);
   assert.deepEqual(run?.stages[2]?.attempts[0]?.revertedFiles, ["built.txt"]);
   assert.equal(await git(["status", "--porcelain"], repo), "");
   assert.equal(await git(["show", `${run!.branch}:built.txt`], repo), "made by Codex");
-  assert.match((await cli("runs")).stdout, /codex.*cost unavailable.*366 input/);
+  assert.match((await cli("runs")).stdout, /codex.*cost unavailable.*488 input/);
   assert.match((await cli("targets")).stdout, /demo\t.*demo/);
-
-  const file = join(store.dir(run!.id), "run.json");
-  const legacy = JSON.parse(readFileSync(file, "utf8"));
-  delete legacy.provider;
-  writeFileSync(file, JSON.stringify(legacy));
-  assert.equal(store.get(run!.id)?.provider, "claude");
+  assert.equal(JSON.parse((await cli("runs", "--id", run!.id)).stdout).provider, "codex");
 });
 
 test("provider config defaults and Codex eval formatting", () => {

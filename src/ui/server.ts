@@ -71,6 +71,7 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
   const clients = new Set<http.ServerResponse>();
   let dockerProbe: ReturnType<typeof dockerReadiness> | undefined;
   let dockerStarting: Promise<boolean> | undefined;
+  let historyBackup: Promise<string> | undefined;
   let port = 0;
 
   const broadcast = (message: LiveMessage) => {
@@ -312,7 +313,15 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
         return;
       }
 
-      if (req.method === "GET" && url.pathname === "/api/chat/history") return json(res, 200, { chats: opts.manager.chatHistory.list() });
+      if (req.method === "GET" && url.pathname === "/api/chat/history") {
+        return json(res, 200, { chats: opts.manager.chatHistory.list(url.searchParams.get("q") ?? "") });
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/history/storage") return json(res, 200, opts.manager.store.history.describe());
+      if (req.method === "POST" && url.pathname === "/api/history/backup") {
+        historyBackup ??= opts.manager.store.history.backup().finally(() => { historyBackup = undefined; });
+        return json(res, 201, { path: await historyBackup });
+      }
 
       const chatMatch = url.pathname.match(/^\/api\/chat\/history\/([a-f0-9-]+)$/i);
       if (chatMatch && req.method === "GET") {
@@ -416,6 +425,7 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
       for (const res of clients) res.end();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      await historyBackup?.catch(() => {});
     },
   };
 }

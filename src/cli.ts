@@ -35,6 +35,7 @@ Usage:
   shipyard deps <target> ["<notes>"]          update dependencies safely (patch/minor by default) and verify
   shipyard eval [--provider=claude|codex] [--task <id>]... [--validate] run the eval suite (--validate checks tasks, no agents, free)
   shipyard runs [--limit <n>]                  list recent runs
+  shipyard runs --id <run-id>                   show a saved run as JSON
   shipyard roles                               list agent roles
   shipyard targets                             list configured target repositories
   shipyard demo-init                           create the demo-shop target repo
@@ -194,7 +195,7 @@ async function main(argv: string[]): Promise<number> {
       const pipelineDeps = deps(config, runner);
       if (checkpointStages) pipelineDeps.checkpoints = { stages: checkpointStages, review: terminalReviewer() };
       const run = await runPipeline({ target, kind, request, provider, model, effort, crew, implementer, budgetUsd, browserAccess,
-        referenceUrls: referenceUrls.length ? referenceUrls : undefined }, pipelineDeps);
+        referenceUrls: referenceUrls.length ? referenceUrls : undefined }, pipelineDeps).finally(() => pipelineDeps.store.close());
       if (run.status === "stopped") {
         console.log(`\nStopped. The worktree is kept as it was, uncommitted work included: ${run.worktree}`);
       }
@@ -205,7 +206,7 @@ async function main(argv: string[]): Promise<number> {
         }
       }
       if (!run.cleanedUp) console.log(`\nReview the branch:  git -C ${run.repo} log --oneline ${run.baseSha.slice(0, 8)}..${run.branch}`);
-      console.log(`Run record:         ${join(config.runsDir, run.id, "run.json")}`);
+      console.log(`Run record         shipyard runs --id ${run.id}`);
       return run.status === "passed" ? 0 : 1;
     }
 
@@ -244,14 +245,26 @@ async function main(argv: string[]): Promise<number> {
       console.log(`Running ${tasks.length} eval task(s)\n${runHeader(config, provider)}`);
       const runner = makeRunner(config, provider);
       stopCodexOnExit(runner);
-      const report = await runEval(tasks, deps(config, runner), provider);
+      const evalDeps = deps(config, runner);
+      const report = await runEval(tasks, evalDeps, provider).finally(() => evalDeps.store.close());
       console.log(`\n${formatReport(report)}`);
       return 0;
     }
 
     case "runs": {
-      const { values } = parseArgs({ args: rest, options: { limit: { type: "string", default: "20" } } });
-      const runs = new RunStore(config.runsDir).list().slice(0, Number(values.limit));
+      const { values } = parseArgs({ args: rest, options: { limit: { type: "string", default: "20" }, id: { type: "string" } } });
+      const store = new RunStore(config.runsDir);
+      if (values.id) {
+        try {
+          const run = store.get(values.id);
+          if (!run) { console.error("No such run."); return 1; }
+          console.log(JSON.stringify(run, null, 2));
+          return 0;
+        } finally { store.close(); }
+      }
+      let runs;
+      try { runs = store.list(Number(values.limit)); }
+      finally { store.close(); }
       if (!runs.length) console.log("No runs yet.");
       for (const r of runs) {
         const stages = r.stages.map((s) => `${s.name}${s.status === "passed" ? "✓" : s.status === "failed" ? "✗" : "…"}`).join(" ");

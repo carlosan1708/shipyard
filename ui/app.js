@@ -87,6 +87,7 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 const dockerSetup = { status: null, checking: null, starting: false, error: "" };
+const chatSearch = { query: "", results: [], pending: false, error: "", timer: null, request: null };
 
 // ── DOM helper ───────────────────────────────────────────
 
@@ -4536,19 +4537,103 @@ function rememberChatTab() {
 function renderChatHistory() {
   const list = $("chat-history-list");
   const selected = chat.id;
-  list.replaceChildren(...chat.history.map((entry) => h("li", {},
+  const entries = chatSearch.query ? chatSearch.results : chat.history;
+  list.replaceChildren(...entries.map((entry) => h("li", {},
     chatButton(entry.title, () => void openSavedChat(entry.id), { class: `chat-history-item${selected === entry.id ? " selected" : ""}`,
       title: entry.title, "aria-current": selected === entry.id ? "true" : undefined }))));
   const status = $("chat-history-status");
-  status.textContent = chat.historyError || (!chat.historyReady ? "Loading chats…" : chat.history.length ? "" : "No saved chats yet.");
+  status.textContent = chatSearch.query ? chatSearch.error || (chatSearch.pending ? "Searching saved chats…" : !entries.length ?
+    "No chats match your search." : entries.length === 100 ? "Showing up to 100 results. Refine your search to see more." : "") :
+    chat.historyError || (!chat.historyReady ? "Loading chats…" : entries.length ? "" : "No saved chats yet.");
   status.hidden = !status.textContent;
+}
+
+function searchSavedChats({ keepResults = false } = {}) {
+  clearTimeout(chatSearch.timer);
+  chatSearch.request?.abort();
+  const query = $("chat-history-search").value.trim();
+  Object.assign(chatSearch, { query, results: keepResults ? chatSearch.results : [], pending: Boolean(query), error: "", request: null });
+  if (query) chatSearch.timer = setTimeout(async () => {
+    const request = new AbortController();
+    chatSearch.request = request;
+    try {
+      const { chats } = await api(`/api/chat/history?q=${encodeURIComponent(query)}`, { signal: request.signal });
+      if (chatSearch.request === request) chatSearch.results = chats;
+    } catch (error) {
+      if (!request.signal.aborted) chatSearch.error = error.message;
+    } finally {
+      if (chatSearch.request === request) {
+        chatSearch.pending = false;
+        renderChatHistory();
+      }
+    }
+  }, 180);
+  renderChatHistory();
+}
+
+function wireHistoryControls() {
+  const toggle = $("chat-history-search-toggle");
+  const search = $("chat-history-search");
+  const row = $("chat-history-search-row");
+  toggle.addEventListener("click", () => {
+    row.hidden = !row.hidden;
+    toggle.setAttribute("aria-expanded", String(!row.hidden));
+    if (row.hidden) { search.value = ""; searchSavedChats(); }
+    else search.focus();
+  });
+  search.addEventListener("input", searchSavedChats);
+  search.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      toggle.click();
+      toggle.focus();
+    }
+  });
+
+  const dialog = $("history-storage-dialog");
+  const status = $("history-storage-status");
+  const backup = $("history-backup-create");
+  const backupStatus = $("history-backup-status");
+  const copyPath = $("history-backup-copy");
+  let busy = false;
+  $("history-storage-open").addEventListener("click", async () => {
+    status.textContent = "Loading history storage…";
+    backup.disabled = true;
+    dialog.showModal();
+    try {
+      const { path, runs, chats, events, imported } = await api("/api/history/storage");
+      const skipped = imported ? imported.skipped.runs + imported.skipped.events + imported.skipped.chats : 0;
+      status.replaceChildren(
+        h("strong", { text: `SQLite · ${runs} ${runs === 1 ? "run" : "runs"} · ${chats} ${chats === 1 ? "chat" : "chats"} · ${events} ${events === 1 ? "event" : "events"}` }),
+        h("p", { class: "field-help mono", text: path }),
+        skipped ? h("p", { text: `Could not import ${skipped} older entries. Their original files are available.` }) : null,
+      );
+      backup.disabled = busy;
+    } catch (error) { status.textContent = error.message; }
+  });
+  $("history-storage-close").addEventListener("click", () => dialog.close());
+  backup.addEventListener("click", async () => {
+    if (busy) return;
+    busy = true;
+    backup.disabled = true;
+    copyPath.hidden = true;
+    backupStatus.textContent = "Creating SQLite backup…";
+    try {
+      const { path } = await api("/api/history/backup", { method: "POST" });
+      backupStatus.replaceChildren(h("strong", { text: "Backup saved on this computer" }), h("p", { class: "mono", text: path }));
+      copyPath.hidden = false;
+      copyPath.onclick = () => copy(path, "Backup path");
+    } catch (error) { backupStatus.textContent = error.message; }
+    finally { busy = false; backup.disabled = false; }
+  });
 }
 
 function rememberSavedChat(saved) {
   if (chat.history.some((entry) => entry.id === saved.id && entry.updatedAt > saved.updatedAt)) return;
   chat.history = [saved, ...chat.history.filter((entry) => entry.id !== saved.id)].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   chat.historyReady = true;
-  renderChatHistory();
+  if (chatSearch.query) searchSavedChats({ keepResults: true });
+  else renderChatHistory();
 }
 
 function saveChat({ context = true } = {}) {
@@ -5161,6 +5246,7 @@ async function main() {
   wireChat();
   wireAddRepo();
   wireRunControls();
+  wireHistoryControls();
   wireBudgetIncrease();
   wireBranchPreparation();
   wireGitRemote();

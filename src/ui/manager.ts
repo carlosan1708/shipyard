@@ -79,6 +79,12 @@ export class LiveRunStore extends RunStore {
     this.emit({ type: "run", run: structuredClone(run) });
   }
 
+  override update(runId: string, change: (run: RunRecord) => boolean) {
+    const result = super.update(runId, change);
+    if (result?.changed) this.emit({ type: "run", run: structuredClone(result.run) });
+    return result;
+  }
+
   override event(runId: string, event: Record<string, unknown>): void {
     super.event(runId, event);
     this.emit({ type: "event", runId, event: { at: new Date().toISOString(), ...event } });
@@ -189,7 +195,7 @@ export class RunManager {
     this.bus.setMaxListeners(100);
     this.store = new LiveRunStore(opts.runsDir ?? opts.config.runsDir, (m) => this.emit(m));
     this.chatAttachments = new ChatAttachments(join(opts.runsDir ?? opts.config.runsDir, ".chat-attachments"));
-    this.chatHistory = new ChatHistory(join(opts.runsDir ?? opts.config.runsDir, ".chat-history"), (chat) => this.emit({ type: "chat-history", chat }));
+    this.chatHistory = new ChatHistory(this.store.history, (chat) => this.emit({ type: "chat-history", chat }));
     for (const source of this.store.list()) {
       if (source.deployment?.phase === "publishing" && source.deployment.workflowRun) this.trackDeployment(source.id);
       const receipt = source.kind !== "deployment" ? source.firebaseRelease : undefined;
@@ -675,7 +681,12 @@ export class RunManager {
   private inactiveRun(runId: string): RunRecord {
     const run = this.store.get(runId);
     if (!run) throw new UserError("No such run");
-    if (this.active.has(runId)) throw new UserError("This run is active");
+    this.requireInactive(run);
+    return run;
+  }
+
+  private requireInactive(run: RunRecord): void {
+    if (this.active.has(run.id)) throw new UserError("This run is active");
     if (run.ownerPid) {
       try {
         process.kill(run.ownerPid, 0);
@@ -684,7 +695,6 @@ export class RunManager {
         if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
       }
     }
-    return run;
   }
 
   private latestBranchRun(run: RunRecord): RunRecord {
@@ -787,7 +797,7 @@ export class RunManager {
   }
 
   setArchived(runId: string, archived: boolean): RunRecord {
-    return this.saveArchived(this.inactiveRun(runId), archived);
+    return this.saveArchived(runId, archived);
   }
 
   setArchivedRuns(ids: unknown, archived: unknown) {
@@ -800,11 +810,11 @@ export class RunManager {
     const skipped: Array<{ id: string; reason: string }> = [];
     for (const id of new Set<string>(ids)) {
       try {
-        const run = this.inactiveRun(id);
-        if (archived && (!run.finishedAt || run.status === "running" || waiting.has(id) || run.deployment?.phase === "approval")) {
-          throw new UserError("The run must finish before it can be archived in bulk");
-        }
-        this.saveArchived(run, archived);
+        this.saveArchived(id, archived, (run) => {
+          if (archived && (!run.finishedAt || run.status === "running" || waiting.has(id) || run.deployment?.phase === "approval")) {
+            throw new UserError("The run must finish before it can be archived in bulk");
+          }
+        });
         updated.push(id);
       } catch (error) {
         skipped.push({ id, reason: error instanceof UserError ? error.message : "Could not save the run" });
@@ -813,22 +823,27 @@ export class RunManager {
     return { updated, skipped };
   }
 
-  private saveArchived(run: RunRecord, archived: boolean): RunRecord {
-    if (Boolean(run.archivedAt) === archived) return run;
-    run.archivedAt = archived ? run.archivedAt ?? new Date().toISOString() : undefined;
-    this.store.save(run);
-    return run;
+  private saveArchived(runId: string, archived: boolean, validate?: (run: RunRecord) => void): RunRecord {
+    const result = this.store.update(runId, (run) => {
+      this.requireInactive(run);
+      validate?.(run);
+      if (Boolean(run.archivedAt) === archived) return false;
+      run.archivedAt = archived ? new Date().toISOString() : undefined;
+      return true;
+    });
+    if (!result) throw new UserError("No such run");
+    return result.run;
   }
 
   acknowledgeCompletion(runId: string, finishedAt: string): RunRecord {
-    const run = this.store.get(runId);
-    if (!run) throw new UserError("No such run");
-    if (run.status === "running" || run.finishedAt !== finishedAt) throw new UserError("This run's result has changed");
-    if (!run.completionRead) {
+    const result = this.store.update(runId, (run) => {
+      if (run.status === "running" || run.finishedAt !== finishedAt) throw new UserError("This run's result has changed");
+      if (run.completionRead) return false;
       run.completionRead = true;
-      this.store.save(run);
-    }
-    return run;
+      return true;
+    });
+    if (!result) throw new UserError("No such run");
+    return result.run;
   }
 
   async result(runId: string) {
@@ -1711,9 +1726,10 @@ export class RunManager {
     try {
       this.referenceHandoffs.revoke(runId);
       this.draftReviews.delete(runId);
-      this.store.delete(runId);
+      const filesRemoved = this.store.delete(runId);
       await Promise.all([this.stopLocalPreview(runId), this.stopLocalApp(runId)]);
       this.emit({ type: "run-deleted", runId });
+      if (!filesRemoved) throw new UserError("History was deleted, but Shipyard could not remove its local run folder.");
     } finally {
       release?.();
     }
@@ -1726,6 +1742,7 @@ export class RunManager {
     await Promise.allSettled([...this.active.values(), ...this.deploymentPolls.values(), ...this.browserChecks.values(), ...this.verifications.values(), ...this.referenceChecks.values(), ...this.publications.values(), ...this.clones.values(), ...[...this.previews.keys()].map((id) => this.stopLocalPreview(id)), ...[...this.localApps.keys()].map((id) => this.stopLocalApp(id))]);
     await this.cloudReleases.shutdown();
     await this.firebaseHosting?.shutdown();
+    this.store.close();
   }
 
   /** Answer one inbox item. Other items, and other agents, are unaffected. */

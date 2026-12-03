@@ -258,6 +258,12 @@ The suite uses seven tasks against the bundled shop, covering five bugs and two 
 
 Use `npm run eval:validate` to check the seed and reference changes. A real `eval` run uses the selected provider account.
 
+## Local history and SQLite backups
+
+Close older Shipyard dashboards and let any older CLI runs finish before opening this version with the same `runsDir`. The first open imports legacy runs, events, and chats into `shipyard.sqlite3`. The original files stay in place as migration sources. New changes are saved in SQLite, so open this version to see them.
+
+Use **Chats → Search** to find text inside saved messages. **Chats → Storage** shows the database location, history counts, and any skipped legacy entries. **Back up database** creates a consistent SQLite snapshot in `.history-backups` within `runsDir`. That snapshot contains runs, chats, and activity. Attachments stay in the history folder.
+
 ## Implementation map
 
 | Area | Where to look |
@@ -266,7 +272,7 @@ Use `npm run eval:validate` to check the seed and reference changes. A real `eva
 | Agent adapters | [Claude](../src/agent.ts) and [Codex](../src/codex.ts) |
 | Roles and tool guards | [Role definitions](../plugins/shipyard/agents), [lane checks](../src/guards.ts), and [publish hook](../plugins/shipyard/hooks/guard-publish.mjs) |
 | Dashboard and run control | [`ui/`](../ui), [`src/ui/`](../src/ui), and [`src/run-control.ts`](../src/run-control.ts) |
-| Run data | [`src/store.ts`](../src/store.ts), which stores `run.json` and `events.jsonl` per run |
+| Run data | [`src/store.ts`](../src/store.ts) and [`src/history.ts`](../src/history.ts), which store run records, events, and chats in `shipyard.sqlite3` under `runsDir` |
 | Evaluation tasks | [`evals/`](../evals) and [`src/eval.ts`](../src/eval.ts) |
 
 The dashboard binds to `127.0.0.1`, authenticates with a token and a strict cookie, and checks Host and Origin on requests. It uses a content security policy and renders agent text without inserting untrusted HTML.

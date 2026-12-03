@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { TokenUsage } from "./agent.ts";
 import type { FeedbackAttachment } from "./attachments.ts";
 import type { DeploymentProvider, Provider, RunEffort } from "./config.ts";
+import { HistoryDatabase } from "./history.ts";
 import type { ReferenceCheck } from "./references.ts";
 
 /** feature: ship something new · bug: fix a reported problem · deps: update dependencies. */
@@ -235,9 +236,31 @@ function claimLock(path: string, candidate: string, owner: string, lockDir: stri
   }
 }
 
-/** File-backed run history: `<runsDir>/<runId>/run.json` plus an append-only `events.jsonl`. */
+function readRun(record: string): RunRecord {
+  const { designFollowUp, firebaseDeployment, ...run } = JSON.parse(record) as RunRecord & {
+    designFollowUp?: RunFollowUp;
+    firebaseDeployment?: Omit<DeploymentRecord, "provider">;
+  };
+  if (firebaseDeployment) run.deployment ??= { ...firebaseDeployment, provider: "firebase" };
+  run.provider ??= "claude";
+  run.followUp ??= designFollowUp;
+  for (const reference of run.references ?? []) {
+    if (reference.shared && reference.status === "read" && reference.url?.startsWith("https://www.linkedin.com/") &&
+        (!reference.coverage?.length || !reference.missing)) {
+      reference.status = "partial";
+      reference.detail = "Reviewed notes are available, but LinkedIn coverage was not recorded.";
+    }
+  }
+  return run;
+}
+
+/** Run records and ordered events share the history database. Attachments keep their per-run paths. */
 export class RunStore {
-  constructor(readonly runsDir: string) {}
+  readonly history: HistoryDatabase;
+
+  constructor(readonly runsDir: string) {
+    this.history = new HistoryDatabase(runsDir);
+  }
 
   dir(runId: string): string {
     return join(this.runsDir, runId);
@@ -261,63 +284,62 @@ export class RunStore {
   }
 
   save(run: RunRecord): void {
-    const dir = this.dir(run.id);
-    mkdirSync(dir, { recursive: true });
-    const tmp = join(dir, "run.json.tmp");
-    writeFileSync(tmp, JSON.stringify(run, null, 2) + "\n");
-    renameSync(tmp, join(dir, "run.json"));
+    this.saveRecord(run);
+  }
+
+  private saveRecord(run: RunRecord): void {
+    this.history.db.prepare(`INSERT INTO runs (id, created_at, record) VALUES (?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET created_at = excluded.created_at, record = excluded.record`)
+      .run(run.id, run.createdAt, JSON.stringify(run));
   }
 
   event(runId: string, event: Record<string, unknown>): void {
-    const dir = this.dir(runId);
-    mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, "events.jsonl"), JSON.stringify({ at: new Date().toISOString(), ...event }) + "\n");
+    this.history.db.prepare("INSERT INTO run_events (run_id, event) VALUES (?, ?)")
+      .run(runId, JSON.stringify({ at: new Date().toISOString(), ...event }));
   }
 
   /** The last `limit` events of a run, oldest first. */
   events(runId: string, limit = 2000): Array<Record<string, unknown>> {
-    const file = join(this.dir(runId), "events.jsonl");
-    if (!existsSync(file)) return [];
-    const lines = readFileSync(file, "utf8").split("\n").filter(Boolean);
-    return lines.slice(-limit).flatMap((line) => {
-      try {
-        return [JSON.parse(line) as Record<string, unknown>];
-      } catch {
-        return [];
-      }
-    });
+    const count = limit === Infinity ? -1 : Math.max(0, Math.trunc(limit) || 0);
+    const rows = this.history.db.prepare("SELECT event FROM run_events WHERE run_id = ? ORDER BY sequence DESC LIMIT ?")
+      .all(runId, count);
+    return rows.reverse().map(({ event }) => JSON.parse(event as string) as Record<string, unknown>);
   }
 
   get(runId: string): RunRecord | null {
-    const file = join(this.dir(runId), "run.json");
-    if (!existsSync(file)) return null;
-    const { designFollowUp, firebaseDeployment, ...run } = JSON.parse(readFileSync(file, "utf8")) as RunRecord & {
-      designFollowUp?: RunFollowUp;
-      firebaseDeployment?: Omit<DeploymentRecord, "provider">;
-    };
-    if (firebaseDeployment) run.deployment ??= { ...firebaseDeployment, provider: "firebase" };
-    run.provider ??= "claude";
-    run.followUp ??= designFollowUp;
-    for (const reference of run.references ?? []) {
-      if (reference.shared && reference.status === "read" && reference.url?.startsWith("https://www.linkedin.com/") &&
-          (!reference.coverage?.length || !reference.missing)) {
-        reference.status = "partial";
-        reference.detail = "Reviewed notes are available, but LinkedIn coverage was not recorded.";
-      }
-    }
-    return run;
+    const row = this.history.db.prepare("SELECT record FROM runs WHERE id = ?").get(runId);
+    return row ? readRun(row.record as string) : null;
   }
 
-  delete(runId: string): void {
+  update(runId: string, change: (run: RunRecord) => boolean): { run: RunRecord; changed: boolean } | null {
+    return this.history.transaction(() => {
+      const run = this.get(runId);
+      if (!run) return null;
+      const changed = change(run);
+      if (changed) this.saveRecord(run);
+      return { run, changed };
+    });
+  }
+
+  delete(runId: string): boolean {
     if (!/^[\w-]+$/.test(runId)) throw new Error("Invalid run ID");
-    rmSync(this.dir(runId), { recursive: true, force: true });
+    this.history.transaction((db) => {
+      db.prepare("DELETE FROM run_events WHERE run_id = ?").run(runId);
+      db.prepare("DELETE FROM runs WHERE id = ?").run(runId);
+    });
+    try {
+      rmSync(this.dir(runId), { recursive: true, force: true });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
-  list(): RunRecord[] {
-    if (!existsSync(this.runsDir)) return [];
-    return readdirSync(this.runsDir)
-      .map((id) => this.get(id))
-      .filter((r): r is RunRecord => r !== null)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  list(limit = Infinity): RunRecord[] {
+    const count = limit === Infinity ? -1 : Math.max(0, Math.trunc(limit) || 0);
+    return this.history.db.prepare("SELECT record FROM runs ORDER BY created_at DESC, id LIMIT ?").all(count)
+      .map(({ record }) => readRun(record as string));
   }
+
+  close(): void { this.history.close(); }
 }

@@ -398,6 +398,10 @@ code,
 .chat-history-item { width: 100%; text-align: left; color: var(--text); background: transparent; border: 0; border-radius: var(--radius-sm); cursor: pointer; padding: 7px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-history-item:hover { background: var(--panel-2); }
 .chat-history-item.selected { background: var(--accent-weak); }
+.chat-history-search { padding: 0 16px 8px; }
+.chat-history-search input { width: 100%; }
+.history-storage-status { display: grid; gap: 4px; overflow-wrap: anywhere; }
+.history-storage-status p { margin: 0; }
 
 .inbox-col {
   border-left: 1px solid var(--border);

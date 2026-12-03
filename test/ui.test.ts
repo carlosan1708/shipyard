@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
@@ -112,6 +112,13 @@ test("Shipyard chat history persists across server starts and merges saves from 
   const messages = Array.from({ length: 44 }, (_, index) => ({ id: randomUUID(), role: "user",
     content: index ? `Saved message ${index + 1}` : "Remember that the original goal is a read-only dashboard." }));
   const failure = { id: randomUUID(), role: "assistant", failure: { code: "provider-timeout" } };
+  const legacyDirectory = join(config.runsDir, ".chat-history");
+  const legacyFile = join(legacyDirectory, `${id}.json`);
+  const date = "2026-01-01T10:00:00.000Z";
+  const legacy = JSON.stringify({ id, context, createdAt: date, updatedAt: date, title: messages[0]!.content,
+    messageCount: 1, messages: messages.slice(0, 1), removed: [] });
+  mkdirSync(legacyDirectory, { recursive: true });
+  writeFileSync(legacyFile, legacy);
   const runner = new FakeRunner([(req) => {
     const prompt = JSON.parse(req.prompt);
     assert.equal(prompt.earlierConversation[0].content, messages[0]!.content);
@@ -145,10 +152,25 @@ test("Shipyard chat history persists across server starts and merges saves from 
     const auth = { "x-shipyard-token": second.token };
     const loaded = await request(second.port, path, { headers: auth });
     assert.equal(loaded.status, 200);
+    assert.equal(readFileSync(legacyFile, "utf8"), legacy);
     assert.deepEqual(JSON.parse(loaded.body).chat.messages, messages);
     assert.deepEqual(JSON.parse(loaded.body).chat.context, context);
     const listed = await request(second.port, "/api/chat/history", { headers: auth });
     assert.deepEqual(JSON.parse(listed.body).chats.find((entry: { id: string }) => entry.id === linkedId).runIds, ["revision-run", "original-run"]);
+    const search = await request(second.port, "/api/chat/history?q=Saved%20message%2044", { headers: auth });
+    assert.deepEqual(JSON.parse(search.body).chats.map((entry: { id: string }) => entry.id), [id]);
+    const storage = await request(second.port, "/api/history/storage", { headers: auth });
+    assert.equal(JSON.parse(storage.body).imported.chats, 1);
+    assert.equal(JSON.parse(storage.body).chats, 2);
+    const backup = await request(second.port, "/api/history/backup", { headers: auth, method: "POST" });
+    assert.equal(backup.status, 201, backup.body);
+    const backupPath = JSON.parse(backup.body).path;
+    const restoreConfig = parseConfig({ runsDir: "restored", targets: {} }, dir);
+    mkdirSync(restoreConfig.runsDir);
+    copyFileSync(backupPath, join(restoreConfig.runsDir, "shipyard.sqlite3"));
+    const restored = new RunManager({ config: restoreConfig, roles: loadRoles(), runner });
+    try { assert.deepEqual(restored.chatHistory.get(id)?.messages, messages); }
+    finally { await restored.shutdown(); }
     const reply = await request(second.port, "/api/chat", { method: "POST", headers: auth, body: {
       conversationId: id, firstRecentId: messages[42]!.id, messages: [{ role: "user", content: "What was the original decision?" }],
     } });

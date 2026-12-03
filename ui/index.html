@@ -45,6 +45,11 @@
         <section class="chat-history" aria-labelledby="chat-history-title">
           <div class="col-head">
             <h2 id="chat-history-title">Chats</h2>
+            <button type="button" class="btn btn-ghost btn-sm" id="chat-history-search-toggle" aria-expanded="false" aria-controls="chat-history-search-row">Search</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="history-storage-open">Storage</button>
+          </div>
+          <div id="chat-history-search-row" class="chat-history-search" hidden>
+            <input type="search" id="chat-history-search" aria-label="Search saved chats" aria-controls="chat-history-list" placeholder="Search chats…" autocomplete="off" maxlength="160" />
           </div>
           <ul class="chat-history-list" id="chat-history-list"></ul>
           <p class="list-empty" id="chat-history-status" role="status">Loading chats…</p>
@@ -143,6 +148,20 @@
         <div class="inbox-list" id="inbox-list"></div>
       </aside>
     </div>
+
+    <dialog class="dialog" id="history-storage-dialog" aria-labelledby="history-storage-title">
+      <div class="dialog-body">
+        <h2 id="history-storage-title">History storage</h2>
+        <div id="history-storage-status" class="history-storage-status" role="status"></div>
+        <p class="field-help">A database backup includes runs, chats, and activity. Attachments stay in the history folder.</p>
+        <div id="history-backup-status" class="history-storage-status" role="status"></div>
+        <div class="dialog-actions">
+          <button type="button" class="btn btn-ghost" id="history-storage-close">Close</button>
+          <button type="button" class="btn" id="history-backup-copy" hidden>Copy backup path</button>
+          <button type="button" class="btn btn-primary" id="history-backup-create" disabled>Back up database</button>
+        </div>
+      </div>
+    </dialog>
 
     <dialog class="dialog" id="run-control-dialog" aria-labelledby="run-control-title">
       <form method="dialog" class="dialog-body" id="run-control-form">

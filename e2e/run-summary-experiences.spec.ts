@@ -1,4 +1,5 @@
 import { mkdir } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { expect, test as base, type Page } from "@playwright/test";
 import { parseConfig } from "../src/config.ts";
 import { loadRoles } from "../src/roles.ts";
@@ -84,6 +85,37 @@ function actionRequests(page: Page): string[] {
   });
   return submissions;
 }
+
+test("saved chat search finds message text and storage can create a local database backup", async ({ scenario, page }) => {
+  const run = scenario.record("storage-run", "passed");
+  scenario.save(run);
+  await scenario.open(run.id);
+  const chats = page.getByRole("region", { name: "Chats" });
+  const save = async (...messages: string[]) => {
+    const url = new URL(`/api/chat/history/${randomUUID()}`, page.url());
+    const result = await page.request.patch(url.href, { data: {
+      messages: messages.map((content) => ({ id: randomUUID(), role: "user", content })),
+    } });
+    expect(result.ok()).toBe(true);
+  };
+  await save("Dashboard redesign", "Ágil means keeping the pagination independent for every column.");
+  await save("Deployment notes", "Approve the revision.");
+  await chats.getByRole("button", { name: "Search", exact: true }).click();
+  await chats.getByRole("searchbox", { name: "Search saved chats" }).fill("pagination independent");
+  await expect(chats.getByRole("button", { name: "Dashboard redesign" })).toBeVisible();
+  await expect(chats.getByRole("button", { name: "Deployment notes" })).toHaveCount(0);
+  await chats.getByRole("searchbox", { name: "Search saved chats" }).fill("ágil");
+  await expect(chats.getByRole("button", { name: "Dashboard redesign" })).toBeVisible();
+  await chats.getByRole("searchbox", { name: "Search saved chats" }).press("Escape");
+  await expect(chats.getByRole("button", { name: "Deployment notes" })).toBeVisible();
+
+  await chats.getByRole("button", { name: "Storage", exact: true }).click();
+  const storage = page.getByRole("dialog", { name: "History storage" });
+  await expect(storage.getByText(/SQLite · 1 run · /)).toBeVisible();
+  await storage.getByRole("button", { name: "Back up database" }).click();
+  await expect(storage.getByText("Backup saved on this computer")).toBeVisible();
+  await expect(storage.getByText(/\.history-backups.*\.sqlite3/)).toBeVisible();
+});
 
 test("the run list archives a selection or all finished runs and can restore a selection", async ({ scenario, page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
