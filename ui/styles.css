@@ -440,6 +440,7 @@ code,
 
 .runs-header .col-head {
   position: static;
+  flex-wrap: wrap;
 }
 
 .run-search {
@@ -459,6 +460,26 @@ code,
   font-size: 12px;
   text-overflow: ellipsis;
 }
+
+.run-bulk-tools {
+  display: grid;
+  gap: 8px;
+  padding: 8px 16px;
+  border-block: 1px solid var(--border);
+}
+
+.run-bulk-row, .run-checkbox {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.run-bulk-tools p { margin: 0; }
+.run-selectable { display: flex; align-items: flex-start; }
+.run-selectable > .run-item { flex: 1; min-width: 0; }
+.run-selectable-check { display: grid; place-items: center; min-height: 40px; padding: 0 4px 0 8px; cursor: pointer; }
+.run-selectable-check input { width: 16px; height: 16px; margin: 0; }
 
 .repo-context {
   overflow-wrap: anywhere;

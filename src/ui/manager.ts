@@ -787,7 +787,34 @@ export class RunManager {
   }
 
   setArchived(runId: string, archived: boolean): RunRecord {
-    const run = this.inactiveRun(runId);
+    return this.saveArchived(this.inactiveRun(runId), archived);
+  }
+
+  setArchivedRuns(ids: unknown, archived: unknown) {
+    if (typeof archived !== "boolean" || !Array.isArray(ids) || !ids.length ||
+        !ids.every((id) => typeof id === "string" && /^[\w-]+$/.test(id))) {
+      throw new UserError("Choose runs to archive or restore");
+    }
+    const waiting = new Set(this.inbox().map(({ runId }) => runId));
+    const updated: string[] = [];
+    const skipped: Array<{ id: string; reason: string }> = [];
+    for (const id of new Set<string>(ids)) {
+      try {
+        const run = this.inactiveRun(id);
+        if (archived && (!run.finishedAt || run.status === "running" || waiting.has(id) || run.deployment?.phase === "approval")) {
+          throw new UserError("The run must finish before it can be archived in bulk");
+        }
+        this.saveArchived(run, archived);
+        updated.push(id);
+      } catch (error) {
+        skipped.push({ id, reason: error instanceof UserError ? error.message : "Could not save the run" });
+      }
+    }
+    return { updated, skipped };
+  }
+
+  private saveArchived(run: RunRecord, archived: boolean): RunRecord {
+    if (Boolean(run.archivedAt) === archived) return run;
     run.archivedAt = archived ? run.archivedAt ?? new Date().toISOString() : undefined;
     this.store.save(run);
     return run;

@@ -137,6 +137,11 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
         });
       }
 
+      if (req.method === "PATCH" && url.pathname === "/api/runs") {
+        const body = await readJson(req) as { ids?: unknown; archived?: unknown } | null;
+        return json(res, 200, opts.manager.setArchivedRuns(body?.ids, body?.archived));
+      }
+
       const runMatch = url.pathname.match(/^\/api\/runs\/([\w-]+)$/);
       if (req.method === "GET" && runMatch) {
         const run = opts.manager.store.get(runMatch[1]!);

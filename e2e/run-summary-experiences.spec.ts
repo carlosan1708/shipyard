@@ -85,6 +85,45 @@ function actionRequests(page: Page): string[] {
   return submissions;
 }
 
+test("the run list archives a selection or all finished runs and can restore a selection", async ({ scenario, page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const running = scenario.record("still-running", "running");
+  for (const run of [running, scenario.record("first-finished", "passed"), scenario.record("second-finished", "stopped")]) {
+    scenario.save(run);
+  }
+  scenario.snapshot([running.id]);
+  await scenario.open(running.id);
+  const runs = page.getByRole("complementary", { name: "Runs" });
+  const history = runs.getByRole("list", { name: "Run history" });
+  const row = (name: string) => history.getByRole("button", { name: new RegExp(`Revise the design for ${name}`) });
+  await runs.getByRole("button", { name: "Manage runs" }).click();
+  await expect(runs.getByRole("checkbox", { name: /still-running/ })).toHaveCount(0);
+  await runs.getByRole("searchbox", { name: "Search runs" }).fill("first-finished");
+  await runs.getByRole("checkbox", { name: "Select shown" }).check();
+  await runs.getByRole("button", { name: "Archive selected (1)" }).click();
+  await expect(row("first-finished")).toHaveCount(0);
+  await runs.getByRole("searchbox", { name: "Search runs" }).fill("");
+  await expect(row("second-finished")).toBeVisible();
+  await expect(row("still-running")).toBeVisible();
+
+  await runs.getByRole("searchbox", { name: "Search runs" }).fill("still-running");
+  await runs.getByRole("button", { name: "Archive all finished (1)" }).click();
+  await runs.getByRole("searchbox", { name: "Search runs" }).fill("");
+  await expect(row("second-finished")).toHaveCount(0);
+  await expect(row("still-running")).toBeVisible();
+
+  await runs.getByRole("button", { name: "Archived", exact: true }).click();
+  await expect(row("first-finished")).toBeVisible();
+  await expect(row("second-finished")).toBeVisible();
+  await runs.getByRole("checkbox", { name: /first-finished/ }).check();
+  await runs.getByRole("button", { name: "Restore selected (1)" }).click();
+  await expect(row("first-finished")).toHaveCount(0);
+  await expect(row("second-finished")).toBeVisible();
+  await runs.getByRole("button", { name: "Back to runs", exact: true }).click();
+  await expect(row("first-finished")).toBeVisible();
+  await expect(row("still-running")).toBeVisible();
+});
+
 test("run controls stay available above the conversation and can request a pause", async ({ scenario, page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const running = scenario.record("controlled-run", "running");

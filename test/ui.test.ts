@@ -968,6 +968,44 @@ for (const provider of ["claude", "codex"] as const) {
   });
 }
 
+test("bulk archiving keeps active runs and restores the same saved worktrees", { timeout: 20_000 }, async () => {
+  const { manager, config } = await makeManager([fix]);
+  const token = "a".repeat(48);
+  const server = await startUiServer({ manager, config, token });
+  const bulk = (ids: string[], archived: boolean) => request(server.port, "/api/runs", {
+    headers: { "x-shipyard-token": token }, method: "PATCH", body: { ids, archived },
+  });
+  try {
+    const id = manager.start({ target: "t0", kind: "feature", request: "Fix addition", crew: [], checkpoints: [] });
+    const finished = await manager.whenDone(id);
+    assert.equal(finished?.status, "passed");
+    assert.ok(finished);
+    const saved = manager.store.get(id);
+    assert.ok(saved);
+    manager.store.save({ ...finished, id: "active-run", status: "running", finishedAt: undefined, ownerPid: process.pid });
+    manager.store.save({ ...finished, id: "stopped-run", status: "stopped" });
+
+    assert.equal((await bulk([id, "../outside"], true)).status, 400);
+    assert.equal(manager.store.get(id)?.archivedAt, undefined);
+    const archive = await bulk([id, "active-run", "stopped-run", id], true);
+    assert.equal(archive.status, 200);
+    assert.deepEqual(JSON.parse(archive.body), {
+      updated: [id, "stopped-run"],
+      skipped: [{ id: "active-run", reason: "This run is active in another Shipyard process" }],
+    });
+    assert.ok(manager.store.get(id)?.archivedAt);
+    assert.ok(manager.store.get("stopped-run")?.archivedAt);
+    assert.equal(manager.store.get("active-run")?.archivedAt, undefined);
+
+    assert.equal((await bulk([id, "stopped-run"], false)).status, 200);
+    assert.deepEqual(manager.store.get(id), saved);
+    assert.equal(manager.store.get("stopped-run")?.archivedAt, undefined);
+    assert.ok(existsSync(finished.worktree));
+  } finally {
+    await Promise.all([manager.shutdown(), server.close()]);
+  }
+});
+
 test("a bug run honors a pause before final regression verification", { timeout: 30_000 }, async () => {
   const { manager } = await makeManager([fix]);
   const id = manager.start({ target: "t0", kind: "bug", request: "Fix addition", crew: [], checkpoints: ["implement"] });

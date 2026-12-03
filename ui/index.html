@@ -41,6 +41,7 @@
           <div class="col-head">
             <h2>Runs</h2>
             <span class="col-sub" id="runs-sub" role="status"></span>
+            <button type="button" class="btn btn-ghost btn-sm" id="manage-runs" aria-controls="run-bulk-tools" aria-expanded="false">Manage runs</button>
             <button type="button" class="btn btn-ghost btn-sm" id="archive-toggle" aria-pressed="false">Archived</button>
           </div>
           <div class="run-search">
@@ -50,8 +51,20 @@
               <select id="run-status-filter" aria-label="Filter runs by status" aria-controls="run-list"><option value="">All statuses</option></select>
             </div>
           </div>
+          <section id="run-bulk-tools" class="run-bulk-tools" aria-label="Bulk run actions" hidden>
+            <div class="run-bulk-row">
+              <label class="run-checkbox"><input type="checkbox" id="run-select-shown" /> Select shown</label>
+              <span id="run-selection-count" class="chat-sr-only" role="status"></span>
+            </div>
+            <div class="run-bulk-row">
+              <button type="button" class="btn btn-sm btn-primary" id="run-archive-selected"></button>
+              <button type="button" class="btn btn-sm" id="run-archive-all" aria-describedby="run-archive-scope"></button>
+            </div>
+            <p id="run-archive-scope" class="field-help">Archive all includes finished runs hidden by filters.</p>
+            <p id="run-archive-result" class="field-help" role="status" hidden></p>
+          </section>
         </div>
-        <ul class="run-list" id="run-list"></ul>
+        <ul class="run-list" id="run-list" aria-label="Run history"></ul>
       </aside>
 
       <main class="col workspace-col">

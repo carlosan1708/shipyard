@@ -69,6 +69,9 @@ const state = {
   selected: null,
   runDetailsOpen: false,
   showArchived: false,
+  runSelection: null,
+  runBulkBusy: false,
+  runBulkStatus: "",
   stopping: new Set(),
   resuming: new Set(),
   results: new Map(),
@@ -799,6 +802,7 @@ function updateRunFilters() {
 
 function renderRuns() {
   const list = $("run-list");
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.selectRun : undefined;
   updateRunFilters();
   const repo = $("run-repo-filter").value;
   const statusFilter = $("run-status-filter").value;
@@ -815,9 +819,14 @@ function renderRuns() {
     items.push(runItem({ id, title: firstLine(run.request), status: "starting", meta: `${run.target} · starting…` }));
   }
   const runs = visibleRuns();
+  const selectable = state.runSelection ? runs.filter(canSelectRunForArchive) : [];
+  const eligible = new Set(selectable.map(({ id }) => id));
+  const shown = [];
   for (const run of runs) {
     const status = runStatus(run);
     if (!matches(run, status)) continue;
+    const canSelect = eligible.has(run.id);
+    if (canSelect) shown.push(run.id);
     const waiting = inboxFor(run.id).length;
     const live = state.active.has(run.id) ? state.lastActivity.get(run.id) : null;
     items.push(
@@ -830,12 +839,15 @@ function renderRuns() {
         meta: run.deployment ? `${run.target} · ${DEPLOYMENT_PROVIDERS[run.deployment.provider]} · ${status === "interrupted" ? "Interrupted" : DEPLOYMENT_PHASE_LABEL[run.deployment.phase]}` :
           `${run.target} · ${KIND_SHORT[run.kind] ?? run.kind} · ${providerLabel(run.provider)} · ${ago(run.createdAt)} · ${usageLabel(run.totals)}`,
         live: live ? runActivityLabel(live) : null,
+        canSelect,
       }),
     );
   }
   const filtered = Boolean(query || repo || statusFilter);
   const empty = filtered ? "No matching runs." : state.showArchived ? "No archived runs." : "No runs yet.";
   list.replaceChildren(...(items.length ? items : [h("li", { class: "list-empty", text: empty })]));
+  if (focused) list.querySelector(`[data-select-run="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+  renderRunBulkTools(shown, selectable);
   const running = state.active.size;
   const summary = filtered ? `${items.length} ${items.length === 1 ? "match" : "matches"}`
     : !state.showArchived && running ? `${running} running` : runs.length ? `${runs.length} total` : "";
@@ -844,10 +856,59 @@ function renderRuns() {
   $("archive-toggle").textContent = state.showArchived ? "Back to runs" : "Archived";
 }
 
-function runItem({ id, title, status, meta, badge, live, paused }) {
+function canSelectRunForArchive(run) {
+  if (state.active.has(run.id) || run.status === "running" || inboxFor(run.id).length || run.deployment?.phase === "approval") return false;
+  return state.showArchived || Boolean(run.finishedAt);
+}
+
+function renderRunBulkTools(shown, selectable) {
+  const selection = state.runSelection;
+  const archiveView = state.showArchived;
+  const busy = state.runBulkBusy;
+  $("run-bulk-tools").hidden = !selection;
+  $("manage-runs").textContent = selection ? "Done" : "Manage runs";
+  $("manage-runs").setAttribute("aria-expanded", String(Boolean(selection)));
+  $("manage-runs").disabled = busy;
+  $("archive-toggle").disabled = busy;
+  if (!selection) return;
+
+  const shownSet = new Set(shown);
+  for (const id of selection) if (!shownSet.has(id)) selection.delete(id);
+  const toggle = $("run-select-shown");
+  toggle.disabled = busy || !shown.length;
+  toggle.checked = shown.length > 0 && selection.size === shown.length;
+  toggle.indeterminate = selection.size > 0 && !toggle.checked;
+  toggle.onchange = () => {
+    selection.clear();
+    if (toggle.checked) for (const id of shown) selection.add(id);
+    renderRuns();
+  };
+  $("run-selection-count").textContent = `${selection.size} selected`;
+  const archive = $("run-archive-selected");
+  archive.textContent = `${archiveView ? "Restore" : "Archive"} selected (${selection.size})`;
+  archive.disabled = busy || !selection.size;
+  archive.onclick = () => updateRunArchive([...selection], !archiveView);
+  const all = $("run-archive-all");
+  all.hidden = archiveView;
+  all.disabled = busy || !selectable.length;
+  all.textContent = `Archive all finished (${selectable.length})`;
+  all.onclick = () => updateRunArchive(selectable.map(({ id }) => id), true);
+  $("run-archive-scope").hidden = archiveView || shown.length === selectable.length;
+  const feedback = $("run-archive-result");
+  feedback.hidden = !state.runBulkStatus;
+  feedback.textContent = state.runBulkStatus;
+}
+
+function runItem({ id, title, status, meta, badge, live, paused, canSelect }) {
   return h(
     "li",
-    {},
+    { class: canSelect ? "run-selectable" : undefined },
+    canSelect ? h("label", { class: "run-selectable-check" }, h("input", { type: "checkbox", "data-select-run": id, "aria-label": `Select ${title || id}`,
+      checked: state.runSelection.has(id), disabled: state.runBulkBusy, onchange: (event) => {
+        if (event.target.checked) state.runSelection.add(id);
+        else state.runSelection.delete(id);
+        renderRuns();
+      } })) : null,
     h(
       "button",
       { type: "button", class: `run-item${id === state.selected ? " selected" : ""}`, onclick: () => select(id), "aria-current": id === state.selected ? "true" : null },
@@ -3385,6 +3446,25 @@ async function archiveRun(id, archived) {
   }
 }
 
+async function updateRunArchive(ids, archived) {
+  if (state.runBulkBusy || !ids.length) return;
+  state.runBulkBusy = true;
+  state.runBulkStatus = archived ? "Archiving runs…" : "Restoring runs…";
+  renderRuns();
+  try {
+    const { updated, skipped } = await api("/api/runs", { method: "PATCH", body: { ids, archived } });
+    for (const id of updated) state.runSelection?.delete(id);
+    if (updated.includes(state.selected)) void select(null);
+    const result = `${archived ? "Archived" : "Restored"} ${updated.length} ${updated.length === 1 ? "run" : "runs"}.`;
+    state.runBulkStatus = skipped.length ? `${result} ${skipped.length} skipped. ${skipped[0].reason}.` : result;
+  } catch (error) {
+    state.runBulkStatus = error.message;
+  } finally {
+    state.runBulkBusy = false;
+    schedule();
+  }
+}
+
 function openRunControl(id, provider, bundles) {
   const dialog = $("run-control-dialog");
   const form = $("run-control-form");
@@ -3413,8 +3493,15 @@ function wireRunControls() {
   const runStatuses = ["starting", "running", "waiting", "passed", "failed", "error", "stopped", "interrupted"];
   statusFilter.append(...runStatuses.map((value) => h("option", { value, text: STATUS_LABEL[value] })));
   statusFilter.addEventListener("change", () => schedule("runs"));
+  $("manage-runs").addEventListener("click", () => {
+    state.runSelection = state.runSelection ? null : new Set();
+    state.runBulkStatus = "";
+    renderRuns();
+  });
   $("archive-toggle").addEventListener("click", () => {
     state.showArchived = !state.showArchived;
+    state.runSelection?.clear();
+    state.runBulkStatus = "";
     schedule("runs");
   });
   const dialog = $("run-control-dialog");
