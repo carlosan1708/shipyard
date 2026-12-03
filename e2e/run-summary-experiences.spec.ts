@@ -272,6 +272,21 @@ test("a stopped run shows resume as the next step without starting it", async ({
   expect(submissions).toEqual([`/api/runs/${stopped.id}/resume`]);
 });
 
+test("a saved pause is visible in the run list and can be resumed", async ({ scenario, page }) => {
+  const run = scenario.record("paused-run", "stopped");
+  run.pausedAfter = "implement";
+  scenario.save(run);
+  await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({ json: { handoff: { uncommittedCount: 0 } } }));
+  await scenario.open(run.id);
+  const { update, side } = openRunControls(page);
+  await expect(page.getByRole("complementary", { name: "Runs" }).getByTitle("Paused", { exact: true })).toBeVisible();
+  await expect(side.getByText("Paused", { exact: true })).toBeVisible();
+  await expect(update.getByRole("heading", { name: "Run paused" })).toBeVisible();
+  await expect(update).toContainText("Paused after Implement");
+  await update.getByRole("button", { name: "Resume run" }).click();
+  await expect(page.getByRole("region", { name: "Run action" })).toContainText("Continue after Implement using its saved result.");
+});
+
 test("an unresolved code review shows its finding and offers a correction", async ({ scenario, page }) => {
   const run = scenario.record("missing-application-index", "failed");
   const issue = "The Applied page query requires a composite Firestore index.";

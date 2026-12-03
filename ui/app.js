@@ -825,6 +825,7 @@ function renderRuns() {
         id: run.id,
         title: firstLine(run.request),
         status,
+        paused: Boolean(run.pausedAfter),
         badge: waiting ? waiting : null,
         meta: run.deployment ? `${run.target} · ${DEPLOYMENT_PROVIDERS[run.deployment.provider]} · ${status === "interrupted" ? "Interrupted" : DEPLOYMENT_PHASE_LABEL[run.deployment.phase]}` :
           `${run.target} · ${KIND_SHORT[run.kind] ?? run.kind} · ${providerLabel(run.provider)} · ${ago(run.createdAt)} · ${usageLabel(run.totals)}`,
@@ -843,14 +844,14 @@ function renderRuns() {
   $("archive-toggle").textContent = state.showArchived ? "Back to runs" : "Archived";
 }
 
-function runItem({ id, title, status, meta, badge, live }) {
+function runItem({ id, title, status, meta, badge, live, paused }) {
   return h(
     "li",
     {},
     h(
       "button",
       { type: "button", class: `run-item${id === state.selected ? " selected" : ""}`, onclick: () => select(id), "aria-current": id === state.selected ? "true" : null },
-      h("span", { class: `run-dot s-${status}`, title: run.pausedAfter ? "Paused" : STATUS_LABEL[status] ?? status }),
+      h("span", { class: `run-dot s-${status}`, title: paused ? "Paused" : STATUS_LABEL[status] ?? status }),
       h("span", { class: "run-title", text: title || "(untitled)" }),
       badge ? h("span", { class: "count has", title: "Needs your answer", text: String(badge) }) : h("span"),
       h("span", { class: "run-meta", text: meta }),
