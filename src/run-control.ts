@@ -14,6 +14,7 @@ export class RunControl {
   private readonly stoppedSignal = new AbortController();
   get stopSignal(): AbortSignal { return this.stoppedSignal.signal; }
   stopped = false;
+  pauseRequested = false;
   get requestedProvider(): Provider | undefined { return this.pending?.provider; }
 
   beginAttempt(scope = "run"): AbortSignal {

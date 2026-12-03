@@ -61,6 +61,7 @@ export type LiveMessage =
   | { type: "inbox"; item: InboxItem }
   | { type: "inbox-resolved"; id: string; runId: string }
   | { type: "active"; runIds: string[] }
+  | { type: "pause-request"; runId: string; requested: boolean }
   | { type: "targets"; targets: Array<{ name: string; path: string; e2e: boolean; browserAccess?: boolean }> }
   | { type: "run-error"; runId: string; request: string; error: string };
 
@@ -283,6 +284,10 @@ export class RunManager {
 
   activeRunIds(): string[] {
     return [...this.active.keys()];
+  }
+
+  pauseRequestedRunIds(): string[] {
+    return [...this.controls].filter(([, control]) => control.pauseRequested).map(([id]) => id);
   }
 
   /** Resolves when the run finishes (for tests and shutdown). */
@@ -633,6 +638,15 @@ export class RunManager {
     const control = this.controls.get(runId);
     if (!control || control.stopped) throw new UserError("This run has finished or is stopping");
     const { action } = input;
+    if (action === "pause-after-step" || action === "cancel-pause") {
+      const requested = action === "pause-after-step";
+      if (control.pauseRequested !== requested) {
+        control.pauseRequested = requested;
+        this.store.event(runId, { type: requested ? "pause_requested" : "pause_cancelled" });
+        this.emit({ type: "pause-request", runId, requested });
+      }
+      return;
+    }
     if (action === "stop") {
       this.store.event(runId, { type: "stop_requested" });
       this.referenceHandoffs.revoke(runId);

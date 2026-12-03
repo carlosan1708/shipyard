@@ -153,6 +153,8 @@ export interface RunRecord {
   archivedAt?: string;
   ownerPid?: number;
   checkpointStages?: string[];
+  /** A requested pause was reached after this stage, with its outcome saved. */
+  pausedAfter?: string;
   repo: string;
   branch: string;
   worktree: string;

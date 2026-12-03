@@ -326,7 +326,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
     if (continueBranch && (await changedFiles(worktree)).length) throw new Error("There are saved edits in this branch’s worktree. Feedback was not started.");
   }
 
-  const run: RunRecord = resume ? { ...resume, status: "running", ownerPid: process.pid, finishedAt: undefined, archivedAt: undefined, error: undefined, budgetBlockedStage: undefined } : {
+  const run: RunRecord = resume ? { ...resume, status: "running", ownerPid: process.pid, finishedAt: undefined, archivedAt: undefined, error: undefined, budgetBlockedStage: undefined, pausedAfter: undefined } : {
     id,
     kind,
     target: target.name,
@@ -921,6 +921,14 @@ function budgetReached(run: RunRecord, stage: StageName): BudgetReachedError {
     `Approve a higher limit in the dashboard to continue this run.`);
 }
 
+function pauseBeforeStage(run: RunRecord, control: RunControl | undefined, next: string[]) {
+  if (!control?.pauseRequested || control.stopped) return;
+  const last = run.stages.at(-1);
+  if (!last || next.includes(last.name) || !["passed", "failed"].includes(last.status)) return;
+  run.pausedAfter = last.name;
+  throw new RunStoppedError();
+}
+
 async function runParallelReviews(specs: [StageSpec, StageSpec], run: RunRecord, deps: StageDeps) {
   const abort = new AbortController();
   const group: ParallelReviews = { signal: abort.signal, active: new Set(specs.map(({ name }) => name)), reserved: new Map() };
@@ -928,6 +936,7 @@ async function runParallelReviews(specs: [StageSpec, StageSpec], run: RunRecord,
   const snapshots: Awaited<ReturnType<typeof detachedWorktree>>[] = [];
   try {
     for (const _ of specs) snapshots.push(await withRepoLock(run.repo, () => detachedWorktree(run.repo, deps.config.worktreeRoot, head)));
+    pauseBeforeStage(run, deps.control, specs.map(({ name }) => name));
     const results = await Promise.allSettled(specs.map((spec, i) => runStage({ ...spec, isolated: { worktree: snapshots[i]!.worktree, group } }, run, deps)
       .catch((error) => { abort.abort(); throw error; })
       .finally(() => { group.active.delete(spec.name); group.reserved.delete(spec.name); })));
@@ -1005,6 +1014,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     };
   }
 
+  if (!group) pauseBeforeStage(run, control, [spec.name]);
   // Runs without live controls keep the existing budget check before creating a stage record.
   if (!control && outOfBudget(run)) throw budgetReached(run, spec.name);
   const stage: StageRecord = previous ?? { name: spec.name, role: spec.role.name, status: "running", attempts: [] };

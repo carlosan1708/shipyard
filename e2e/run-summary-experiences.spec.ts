@@ -85,6 +85,61 @@ function actionRequests(page: Page): string[] {
   return submissions;
 }
 
+test("run controls stay available above the conversation and can request a pause", async ({ scenario, page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const running = scenario.record("controlled-run", "running");
+  running.stages = [{ name: "implement", role: "backend", status: "running", attempts: [] }];
+  scenario.save(running);
+  scenario.snapshot([running.id]);
+  const actions: string[] = [];
+  await page.route("**/api/runs/controlled-run/control", async (route) => {
+    actions.push(route.request().postDataJSON().action);
+    await route.fulfill({ json: { ok: true } });
+  });
+  await scenario.open(running.id);
+  const controls = page.getByRole("region", { name: "Run controls" });
+  await expect(controls.getByText("shipyard/controlled-run")).toBeVisible();
+  await expect(controls.getByText("Implement", { exact: true })).toBeVisible();
+  await expect(controls.getByRole("button", { name: "Stop run" })).toBeVisible();
+  await expect(controls.getByRole("button", { name: "Steer run" })).toBeVisible();
+  await expect(controls.getByRole("button", { name: "Activity" })).toBeVisible();
+  await controls.getByRole("button", { name: "Pause after this step" }).click();
+  await expect(controls.getByRole("button", { name: "Cancel pause" })).toBeVisible();
+  await expect(controls.getByText("Pause requested", { exact: false })).toBeVisible();
+  await controls.getByRole("button", { name: "Cancel pause" }).click();
+  await expect(controls.getByRole("button", { name: "Pause after this step" })).toBeVisible();
+  await controls.getByRole("button", { name: "Activity" }).click();
+  await expect(page.getByText("Run activity", { exact: true })).toBeFocused();
+  await controls.getByRole("button", { name: "Stop run" }).click();
+  await expect(page.getByRole("region", { name: "Run action" }).getByRole("button", { name: "Confirm stop" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  expect(actions).toEqual(["pause-after-step", "cancel-pause"]);
+});
+
+test("workflow changes lead to GitHub checks and keep local results in their own view", async ({ scenario, page }) => {
+  const run = scenario.record("workflow-run", "passed");
+  scenario.save(run);
+  await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({ json: {
+    canPreview: true,
+    publish: { pullRequestUrl: "https://github.com/example/sample/pull/3" },
+    handoff: { head, fileCount: 1, uncommittedCount: 0, files: [{ path: ".github/workflows/ci.yml", status: "M" }] },
+  } }));
+  await scenario.open(run.id);
+  const { update, inbox } = openRunControls(page);
+  const controls = page.getByRole("region", { name: "Run controls" });
+  await expect(update.getByRole("link", { name: "Open GitHub checks" })).toHaveAttribute("href", "https://github.com/example/sample/pull/3/checks");
+  await expect(inbox.locator("#inbox-toggle-count")).toBeHidden();
+  await controls.getByRole("button", { name: "Changes", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "What changed" })).toBeFocused();
+  await expect(page.getByText("M .github/workflows/ci.yml", { exact: true })).toBeVisible();
+  await controls.getByRole("button", { name: "Checks", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Project checks" })).toBeFocused();
+  await expect(page.getByText("These checks were recorded locally during the run.")).toBeVisible();
+  await inbox.click();
+  await page.getByRole("button", { name: "Mark all read" }).click();
+  await expect(page.getByRole("region", { name: "Run results" })).toBeHidden();
+});
+
 test("a quiet mobile run explains waiting, without turning an unread result into an approval", async ({ scenario, page }) => {
   test.skip(process.env.SHIPYARD_RECORD_DEMO === "1", "The recording follows the feature workflow.");
   await page.setViewportSize({ width: 390, height: 844 });

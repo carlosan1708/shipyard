@@ -131,6 +131,7 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
           targets: opts.manager.targets().map((t) => ({ name: t.name, path: t.path, e2e: Boolean(t.e2e), browserAccess: t.browserAccess })),
           runs: opts.manager.store.list(),
           active: opts.manager.activeRunIds(),
+          pauseRequested: opts.manager.pauseRequestedRunIds(),
           inbox: opts.manager.inbox(),
           referenceHandoffs: opts.manager.referenceHandoffStatuses(),
         });

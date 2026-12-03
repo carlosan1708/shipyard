@@ -923,6 +923,47 @@ test("steer interrupts a Claude question, then switching at a checkpoint continu
   }
 });
 
+test("a pause requested at a checkpoint saves the step and resumes at the next one", { timeout: 20_000 }, async () => {
+  const { manager, config, runner } = await makeManager([fix, (req) => {
+    writeFiles(req.cwd, { "e2e/add.e2e.test.js": UNIT_TEST });
+  }]);
+  assert.ok(runner instanceof FakeRunner);
+  const token = "p".repeat(48);
+  const server = await startUiServer({ manager, config, token });
+  const id = manager.start({ target: "t0", kind: "feature", request: "Fix addition", crew: ["e2e"], checkpoints: ["implement"] });
+  const headers = { "x-shipyard-token": token };
+  const api = (path: string, method = "GET", body?: unknown) => request(server.port, `/api/${path}`, { method, headers, body });
+  const control = (action: string) => api(`runs/${id}/control`, "POST", { action });
+  const pausedIds = async () => JSON.parse((await api("state")).body).pauseRequested;
+  try {
+    const checkpoint = await nextItem(manager, (item) => item.kind === "checkpoint");
+    assert.equal((await control("pause-after-step")).status, 202);
+    assert.deepEqual(await pausedIds(), [id]);
+    assert.equal((await control("cancel-pause")).status, 202);
+    assert.deepEqual(await pausedIds(), []);
+    assert.equal((await control("pause-after-step")).status, 202);
+    assert.ok(manager.inbox().some((item) => item.id === checkpoint.id));
+    assert.ok(!runner.calls[0]?.signal?.aborted);
+    manager.answer(checkpoint.id, { kind: "checkpoint", action: "continue" });
+    const paused = await manager.whenDone(id);
+    assert.equal(paused?.status, "stopped");
+    assert.equal(paused?.pausedAfter, "implement");
+    assert.deepEqual(paused?.stages.map(({ name }) => name), ["implement"]);
+    assert.ok(paused?.stages[0]?.commit);
+    assert.deepEqual(await pausedIds(), []);
+
+    assert.equal((await api(`runs/${id}/resume`, "POST")).status, 202);
+    const resumed = await manager.whenDone(id);
+    assert.equal(resumed?.status, "passed");
+    assert.equal(resumed?.pausedAfter, undefined);
+    assert.deepEqual(resumed?.stages.map(({ name }) => name), ["implement", "e2e"]);
+    assert.equal(runner.calls.length, 2);
+    assert.equal(resumed?.stages[0]?.commit, paused?.stages[0]?.commit);
+  } finally {
+    await Promise.all([manager.shutdown(), server.close()]);
+  }
+});
+
 test("stop interrupts a running gate and keeps the worktree and unrelated runs", { timeout: 20_000 }, async () => {
   const { existsSync } = await import("node:fs");
   const { join } = await import("node:path");

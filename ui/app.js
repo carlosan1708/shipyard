@@ -62,6 +62,8 @@ const state = {
   buffers: new Map(), // runId -> events that arrived while its history was loading
   lastActivity: new Map(), // runId -> last tool/text event
   stageActivity: new Map(), // runId -> each active agent's latest activity
+  pauseRequested: new Set(),
+  pausePending: new Set(),
   starting: new Map(), // runId -> request and repository, until its first record arrives
   open: new Map(), // <details> open state, so re-renders keep what you expanded
   selected: null,
@@ -457,6 +459,7 @@ async function loadState() {
   state.runs = new Map(s.runs.map((r) => [r.id, r]));
   state.results.clear();
   state.active = new Set(s.active);
+  state.pauseRequested = new Set(s.pauseRequested ?? []);
   state.inbox = new Map(s.inbox.map((i) => [i.id, i]));
   state.referenceDrafts = new Map((s.referenceHandoffs ?? []).map(({ runId, url, status }) => [referenceKey(runId, url), status]));
   if ($("new-run-dialog").open) {
@@ -663,7 +666,13 @@ function connect() {
   on("active", ({ runIds }) => {
     state.active = new Set(runIds);
     for (const id of state.stopping) if (!state.active.has(id)) state.stopping.delete(id);
+    for (const id of state.pauseRequested) if (!state.active.has(id)) state.pauseRequested.delete(id);
     schedule();
+  });
+  on("pause-request", ({ runId, requested }) => {
+    if (requested) state.pauseRequested.add(runId);
+    else state.pauseRequested.delete(runId);
+    schedule("detail");
   });
   on("chat-web", ({ turnId, activity }) => {
     if (chat.pending?.id === turnId) $("chat-status").textContent = activity === "read" ? "Reading public sources…" : "Searching the web…";
@@ -752,14 +761,13 @@ function renderMeta() {
   if (state.config?.demo) meta.append(h("span", { class: "pill s-waiting", text: "Demo mode · scripted agents, no provider usage" }));
   const requests = state.inbox.size + activeReferenceAlerts().length + pendingDeployments().length;
   const updates = unreadResults().length;
-  const n = requests + updates;
+  const n = requests;
   const label = [requests ? `${requests} waiting for your input` : "", updates ? `${updates} completed run updates` : ""].filter(Boolean).join(" · ");
   for (const el of [$("inbox-count"), $("inbox-toggle-count")]) {
     el.textContent = n ? String(n) : "";
     el.hidden = !n;
     el.title = label;
     el.classList.toggle("has", requests > 0);
-    el.classList.toggle("has-updates", !requests && updates > 0);
   }
   $("inbox-toggle").title = label || "Inbox";
   if (label) $("inbox-toggle").setAttribute("aria-description", label);
@@ -951,11 +959,92 @@ function renderDetail() {
       summary.change || summary.checks ? h("p", { class: "run-detail-facts", text: [summary.change, summary.checks].filter(Boolean).join(" ") }) : null,
       h("div", { class: "run-next-step" }, h("strong", { text: "Next step" }), h("p", { text: summary.next })),
     ),
-    ...(run.id ? [details(`${run.id}:technical`, "Technical details",
-      () => run.deployment ? renderDeployment(run) : renderTechnicalRun(run, result), false, "run-technical")] : []),
+    ...(run.id ? [details(`${run.id}:activity`, "Run activity", () => renderRunActivity(run)),
+      details(`${run.id}:technical`, "Technical details",
+        () => run.deployment ? renderDeployment(run) : renderTechnicalRun(run, result), false, "run-technical")] : []),
   );
   if (disclosure) root.querySelector(`details[data-disclosure="${CSS.escape(disclosure.dataset.disclosure)}"] > summary`)?.focus({ preventScroll: true });
   panel.scrollTop = scroll;
+}
+
+function renderRunActivity(run) {
+  const events = state.events.get(run.id);
+  if (!events) return h("p", { class: "field-help", text: "Loading activity…" });
+  const rows = events.filter((event) => isRunActivity(event) || ["pause_requested", "pause_cancelled", "stop_requested"].includes(event.type))
+    .slice(-20).reverse().map((event) => {
+      const label = ({ pause_requested: "Pause requested", pause_cancelled: "Pause cancelled", stop_requested: "Stop requested" })[event.type] ?? runActivityLabel(event);
+      return row(event.at ? ago(event.at) : "", label);
+    });
+  return rows.length ? h("ul", { class: "feed" }, rows) : h("p", { class: "field-help", text: "No activity recorded yet." });
+}
+
+function openRunPanel(run, panel) {
+  state.runDetailsOpen = true;
+  const key = `${run.id}:${panel === "activity" ? "activity" : "technical"}`;
+  state.open.set(key, true);
+  if (panel === "changes") state.open.set(`${run.id}:committed-files`, true);
+  renderDetail();
+  const focus = $(`run-handoff-${panel}`) ?? $("detail").querySelector(`[data-disclosure="${CSS.escape(key)}"] > summary`);
+  focus?.focus({ preventScroll: true });
+  focus?.scrollIntoView({ block: "nearest" });
+}
+
+const stageLabel = (name) => name ? name[0].toUpperCase() + name.slice(1).replaceAll("-", " ") : "";
+
+function renderRunControls(run, status, summary, result) {
+  const bar = $("run-controls");
+  const active = Boolean(run?.id && !run.deployment && state.active.has(run.id) && run.status === "running");
+  const stopping = active && state.stopping.has(run.id);
+  const pauseRequested = active && state.pauseRequested.has(run.id);
+  const pausePending = active && state.pausePending.has(run.id);
+  const decision = summary?.action?.decisionId;
+  const current = run?.stages?.filter(({ status }) => status === "running").map(({ name }) => stageLabel(name)).join(" · ");
+  const phase = current || (run?.pausedAfter ? `Paused after ${stageLabel(run.pausedAfter)}` : STATUS_LABEL[status] ?? status);
+  const activity = active && (state.lastActivity.get(run.id) ?? state.events.get(run.id)?.findLast(isRunActivity));
+  const latest = stopping ? "Stopping run…" : pauseRequested ? "Pause requested. Shipyard will stop before the next step." :
+    !decision && activity ? runActivityLabel(activity) : "";
+  const hasHandoff = Boolean(result?.handoff);
+  const key = run ? JSON.stringify([run.id, run.target, run.branch, phase, latest, active, stopping, pauseRequested, pausePending, decision, hasHandoff]) : "";
+  if (bar.dataset.snapshot === key) return;
+  bar.dataset.snapshot = key;
+  bar.hidden = !run;
+  const focusedAction = bar.contains(document.activeElement) ? document.activeElement.dataset.control : undefined;
+  const button = (id, label, onclick, options = {}) => chatButton(label, onclick, { "data-control": id, ...options });
+  bar.replaceChildren(...(run ? [
+    h("div", { class: "run-control-facts" }, h("strong", { text: run.target }),
+      run.branch ? h("span", { class: "run-control-branch", text: run.branch }) : null,
+      h("span", { class: `pill s-${status}`, text: phase })),
+    latest ? h("div", { class: "run-control-status", role: "status", text: latest }) : null,
+    run.id ? h("div", { class: "run-control-actions" },
+      decision ? button("decision", summary.action.label, () => focusDecisionCard(decision), { class: "btn btn-primary btn-sm" }) : null,
+      active ? [
+        button("stop", "Stop run", () => useRunUpdateAction(run, { command: "Stop run" }), { disabled: stopping }),
+        button("pause", pauseRequested ? "Cancel pause" : "Pause after this step",
+          () => requestRunPause(run.id, !pauseRequested), { disabled: stopping || pausePending }),
+        button("steer", "Steer run", () => openRunControl(run.id), { disabled: stopping }),
+      ] : null,
+      button("activity", "Activity", () => openRunPanel(run, "activity")),
+      hasHandoff ? [button("changes", "Changes", () => openRunPanel(run, "changes")),
+        button("checks", "Checks", () => openRunPanel(run, "checks"))] : null,
+    ) : null,
+  ].filter(Boolean) : []));
+  if (focusedAction) bar.querySelector(`[data-control="${CSS.escape(focusedAction)}"]`)?.focus({ preventScroll: true });
+}
+
+async function requestRunPause(id, requested) {
+  if (state.pausePending.has(id)) return;
+  state.pausePending.add(id);
+  // Keep the clicked button focused while the request is in flight.
+  try {
+    await api(`/api/runs/${id}/control`, { method: "POST", body: { action: requested ? "pause-after-step" : "cancel-pause" } });
+    if (requested && state.active.has(id)) state.pauseRequested.add(id);
+    else state.pauseRequested.delete(id);
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.pausePending.delete(id);
+    schedule("detail");
+  }
 }
 
 function renderTechnicalRun(run, result) {
@@ -1059,6 +1148,18 @@ function runSummaryChecks(run, result) {
   return `${passed} of ${latest.size} recorded checks passed.${environment}${skipped ? ` ${skipped} tests skipped.` : ""}`;
 }
 
+function githubChecksUrl(result) {
+  const match = result.publish?.pullRequestUrl?.match(/^(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+)\/?$/i);
+  return match ? `${match[1]}/checks` : undefined;
+}
+
+function workflowOnly(result) {
+  const handoff = result.handoff;
+  const files = handoff?.files ?? [];
+  return handoff?.uncommittedCount === 0 && files.length > 0 && files.length === handoff.fileCount &&
+    files.every(({ path }) => path.startsWith(".github/workflows/"));
+}
+
 function deliveredBrief(run) {
   const stages = run.stages ?? [];
   for (const stage of stages.toReversed()) {
@@ -1154,7 +1255,7 @@ function runSummary(run, result) {
       run.cleanedUp ? "The empty worktree was removed." : undefined;
   const summary = {
     heading: status === "passed" ? run.followUp ? "Revision complete" : "Run complete" :
-      status === "stopped" ? "Run stopped" : status === "interrupted" ? "Run interrupted" : "Run needs attention",
+      status === "stopped" ? run.pausedAfter ? "Run paused" : "Run stopped" : status === "interrupted" ? "Run interrupted" : "Run needs attention",
     change,
     description: saved === 0 && committed > 0 ? deliveredBrief(run) : undefined,
     checks: run.finishedAt ? runSummaryChecks(run, result) : undefined,
@@ -1187,7 +1288,8 @@ function runSummary(run, result) {
       return { ...offer("Resume run", "Resume run", "Resolve the Docker issue above, then resume this run."),
         heading: "Docker needs attention", description: run.error.slice("Could not run the project check in Docker:".length).trim().slice(0, 320) };
     }
-    return offer("Resume run", "Resume run", "Continue from the saved worktree.");
+    return offer("Resume run", "Resume run", run.pausedAfter ?
+      `Paused after ${stageLabel(run.pausedAfter)}. Resume to continue to the next step.` : "Continue from the saved worktree.");
   }
   if (result.canFixRevision) return offer("Retry repair", "Retry repair", "The crew can retry the failed check.");
   if (result.recheckStage) return offer("Check saved edits", "Check saved edits", "Run the checks again on the saved edits.");
@@ -1199,6 +1301,11 @@ function runSummary(run, result) {
   if (status === "passed" && committed === 0 && !saved) {
     return { ...summary, next: "Tell Shipyard what you’d like to change." };
   }
+  if (status === "passed" && workflowOnly(result)) {
+    const href = githubChecksUrl(result);
+    return { ...summary, next: "This run changed GitHub workflows. Review their checks before merging.",
+      action: href ? { label: "Open GitHub checks", href } : { label: "View checks", panel: "checks" } };
+  }
   if (status === "passed" && (result.canPreview || result.previewUrl)) {
     return offer("Preview the changes", "Open local preview",
       saved ? "Preview the saved edits and tell Shipyard what you think." : "Preview this version and tell Shipyard what you think.");
@@ -1207,8 +1314,10 @@ function runSummary(run, result) {
     return offer("Open local app", "Open local app", "Open the app to try this version.");
   }
   if (status === "passed" && result.localApp?.starting) return { ...summary, next: "The local app is starting." };
+  if (status === "passed" && result.canRunLocally) return offer("Run locally", "Run locally", "Start the app to try this version.");
   if (status === "passed" && saved) return { ...summary, next: "Review the saved edits before sharing this version." };
-  return { ...summary, next: status === "passed" ? "Ask what changed or describe another revision." : "Open Run details to see where the run stopped." };
+  return { ...summary, next: status === "passed" ? "Review the changed files or request a revision." : "Open Run details to see where the run stopped.",
+    action: status === "passed" && result.handoff ? { label: "View changes", panel: "changes" } : undefined };
 }
 
 function placeChatRunUpdate(region, runId) {
@@ -1221,7 +1330,8 @@ function placeChatRunUpdate(region, runId) {
 function renderChatRunUpdate(run, summary) {
   const region = $("chat-run-update");
   placeChatRunUpdate(region, chat.runId);
-  const key = summary ? JSON.stringify([chat.runId, summary]) : "";
+  const canRevise = run?.status === "passed" && state.results.get(run.id)?.canGiveFeedback;
+  const key = summary ? JSON.stringify([chat.runId, summary, canRevise]) : "";
   if (region.dataset.snapshot === key) return;
   region.dataset.snapshot = key;
   const focus = region.contains(document.activeElement);
@@ -1239,6 +1349,7 @@ function renderChatRunUpdate(run, summary) {
       action && !action.decisionId ? chatButton(action.label, () => useRunUpdateAction(run, action),
         { class: "btn btn-primary btn-sm" }) : null,
     summary.reviewFeedback ? chatButton("Fix review findings", () => openFeedback(run, summary.reviewFeedback)) : null,
+    canRevise ? chatButton("Request changes", () => openFeedback(run)) : null,
   ].filter(Boolean) : []));
   if (focus) region.querySelector("h2")?.focus({ preventScroll: true });
   if (summary && following && region === region.parentElement.lastElementChild) region.scrollIntoView({ block: "nearest" });
@@ -1246,6 +1357,7 @@ function renderChatRunUpdate(run, summary) {
 
 async function useRunUpdateAction(run, action) {
   if (run.id !== chat.runId) return;
+  if (action.panel) return openRunPanel(run, action.panel);
   if (action.reviewChanges) {
     state.runDetailsOpen = true;
     state.open.set(`${run.id}:technical`, true);
@@ -1272,7 +1384,7 @@ async function useRunUpdateAction(run, action) {
   const command = runCommands(run, result).find(({ label }) => label === action.command);
   if (!command?.execute) return toast("That action is no longer available.", true);
   if (chat.runAction?.busy) return;
-  const draft = { runId: run.id, id: command.id, label: command.label, hint: command.hint };
+  const draft = { runId: run.id, id: command.id, label: command.id === "stop" ? "Confirm stop" : command.label, hint: command.hint };
   if (command.id === "preview" || command.id === "open-local-app") {
     const tab = window.open("about:blank", "_blank");
     if (tab) tab.opener = null;
@@ -1328,7 +1440,8 @@ function runResult(run, result, recovery) {
     ),
     !recovery && run.error ? h("p", { class: "run-result-error", text: run.error }) : null,
     h("p", { text: [
-      gates.length ? `${passed}/${gates.length} checks passed` : "No recorded checks",
+      result.handoff?.uncommittedCount > 0 ? runSummaryChecks(run, result) :
+        gates.length ? `${passed}/${gates.length} recorded checks passed` : "No recorded checks",
       run.cleanedUp ? "Empty worktree removed" : result.handoff?.uncommittedCount ?
         `${result.handoff.uncommittedCount} file${result.handoff.uncommittedCount === 1 ? "" : "s"} with saved edits` : `${commits} local commit${commits === 1 ? "" : "s"}`,
     ].join(" · ") }),
@@ -1441,6 +1554,10 @@ function reportSections(text) {
 
 function renderHandoff(run, result, checks) {
   const info = result.handoff;
+  const verifiedEdits = ["passed", "failed"].includes(result.savedEditsCheck);
+  const verifiedHead = info?.uncommittedCount === 0 && info.head && run.verification?.head === info.head;
+  const stale = info?.uncommittedCount > 0 && !verifiedEdits;
+  const github = githubChecksUrl(result);
   const reports = run.stages.filter((stage) => stage.name !== "orchestrate" && stage.name !== "plan")
     .flatMap((stage) => {
       const summary = stage.attempts.findLast((attempt) => !attempt.rechecked)?.summary?.trim();
@@ -1465,7 +1582,7 @@ function renderHandoff(run, result, checks) {
   const inspections = run.stages.flatMap((stage) => stage.attempts.flatMap((attempt) => (attempt.browserInspections ?? []).map((label) => `${roleLabel(stage.role)} · ${label}`)));
   return h("div", { class: "handoff-grid" },
     h("section", { class: "handoff-panel" },
-      h("h3", { text: "What changed" }),
+      h("h3", { id: "run-handoff-changes", tabindex: "-1", text: "What changed" }),
       info?.head ? h("p", { class: "muted", text: `${info.fileCount ?? "—"} committed files · ${info.head.slice(0, 8)}` }) : null,
       info?.uncommittedFiles?.length ? details(`${run.id}:saved-edits`, `Saved worktree edits (${info.uncommittedCount})`,
         h("ul", { class: "handoff-files mono" }, info.uncommittedFiles.map((path) => h("li", { text: path })))) : null,
@@ -1481,13 +1598,19 @@ function renderHandoff(run, result, checks) {
         h("ul", { class: "handoff-files mono" }, info.files.map(({ status, path }) => h("li", { text: `${status}  ${path}` })))) : null,
     ),
     h("section", { class: "handoff-panel" },
-      h("h3", { text: "Project checks" }),
+      h("h3", { id: "run-handoff-checks", tabindex: "-1", text: "Project checks" }),
+      h("p", { class: "field-help", text: stale ? "Saved edits still need to be checked. These are earlier results." :
+        verifiedEdits ? "The saved edits were rechecked. Earlier stage results are also listed below." :
+          verifiedHead ? `Includes local verification of ${info.head.slice(0, 8)}.` : "These checks were recorded locally during the run." }),
       checks.size ? h("ul", {}, [...checks.values()].map((gate) => h("li", {},
         h("span", { class: `handoff-check ${gateOk(gate) ? "is-pass" : "is-fail"}`, text: gateOk(gate) ? gate.expectFailure ? "Reproduced" : "Passed" : "Failed" }),
-        gate.command,
+        gate.command, (verifiedEdits || verifiedHead) && run.verification?.checks.includes(gate) ? " · rechecked" : null,
         !gateOk(gate) && gate.outputTail ? details(`${run.id}:check:${gate.command}`, "Check output", h("pre", { class: "browser-check-output", text: gate.outputTail })) : null,
       ))) : h("p", { class: "muted", text: "No automated checks were recorded." }),
       inspections.length ? details(`${run.id}:browser-inspections`, "Agent browser inspections", h("ul", {}, inspections.map((label) => h("li", { text: label })))) : null,
+      github ? h("a", { class: "btn btn-sm", href: github, target: "_blank", rel: "noopener noreferrer", text: "Open GitHub checks" }) : null,
+      result.recheckStage && stale && !state.verificationPending.has(run.id) ?
+        chatButton("Check saved edits", () => useRunUpdateAction(run, { command: "Check saved edits" })) : null,
     ),
     h("section", { class: "handoff-panel" },
       h("h3", { text: "Pending" }),
@@ -1844,7 +1967,11 @@ function renderInbox() {
     oldOutcomes?.remove();
   } else {
     const resultList = h("section", { class: "inbox-results", "aria-label": "Run results" },
-      h("h3", { class: "section-label", text: "Run results" }),
+      h("div", { class: "inbox-results-heading" }, h("h3", { class: "section-label", text: "Run results" }),
+        chatButton("Mark all read", (event) => {
+          event.currentTarget.disabled = true;
+          void acknowledgeResults(outcomes);
+        })),
       outcomes.map(completionCard),
     );
     if (oldOutcomes) oldOutcomes.replaceWith(resultList);
@@ -1869,13 +1996,17 @@ function completionCard(run) {
 }
 
 async function acknowledgeResult(run) {
-  try {
+  return acknowledgeResults([run]);
+}
+
+async function acknowledgeResults(runs) {
+  const outcomes = await Promise.allSettled(runs.map(async (run) => {
     const { run: saved } = await api(`/api/runs/${run.id}`, { method: "PATCH", body: { acknowledgeCompletion: run.finishedAt } });
-    state.runs.set(saved.id, saved);
-    schedule();
-  } catch (error) {
-    toast(error.message, true);
-  }
+    if (state.runs.get(saved.id)?.finishedAt === saved.finishedAt) state.runs.set(saved.id, saved);
+  }));
+  schedule();
+  const failed = outcomes.filter(({ status }) => status === "rejected").length;
+  if (failed) toast(`Couldn’t mark ${failed} ${failed === 1 ? "result" : "results"} as read.`, true);
 }
 
 function decisionKindLabel(item) {
@@ -1929,7 +2060,8 @@ function inlineDecisionCard(item) {
       await api(`/api/inbox/${item.id}`, { method: "POST", body: { ...answer, attachments } });
       state.inbox.delete(item.id);
       if (conversationId === chat.id && chat.runId === item.runId) {
-        appendChat({ role: "assistant", runId: item.runId, content: inlineDecisionReceipt(answer) });
+        const receipt = inlineDecisionReceipt(answer);
+        if (receipt) appendChat({ role: "assistant", runId: item.runId, content: receipt });
         if (restoreFocus && (el.contains(document.activeElement) || document.activeElement === document.body)) {
           $("chat-input").focus({ preventScroll: true });
         }
@@ -1961,7 +2093,7 @@ function inlineDecisionCard(item) {
 
 function inlineDecisionReceipt(answer) {
   if (answer.kind === "question") return "Answer sent to the agent.";
-  if (answer.kind === "checkpoint") return ({ continue: "Checkpoint confirmed.", feedback: "Feedback sent to the crew.", stop: "Stop requested." })[answer.action];
+  if (answer.kind === "checkpoint") return ({ feedback: "Feedback sent to the crew.", stop: "Stop requested." })[answer.action];
   if (answer.kind === "permission") return ({ allow: "Permission granted once.", "allow-run": "Permission granted for this run.", deny: "Permission denied." })[answer.decision];
   return answer.action === "approve" ? "Reference approved." : "Reference skipped.";
 }
@@ -2143,6 +2275,9 @@ function checkpointBody(item, send) {
       ? "No files changed. Add feedback to retry this step, or stop the run."
       : "This step needs another attempt. Review the details, then add feedback to retry or stop the run." }));
   }
+  if (c.canContinue && c.stage === "plan" && c.outcome === "passed") {
+    body.append(h("p", { class: "field-help", text: "Approving starts implementation in this repository." }));
+  }
   if (c.expectedBehavior) body.append(h("p", {}, h("strong", { text: "Expected behavior" }), ` · ${c.expectedBehavior}`));
   if (c.summary?.trim()) extra.append(accessBlocked ? section("report", `Agent report · attempt ${c.attempt}`, md(c.summary.trim(), "summary")) :
     checkpointSummary(c.summary.trim(), key));
@@ -2202,9 +2337,10 @@ function checkpointBody(item, send) {
     c.gates.length ? `${checksPassed}/${c.gates.length} checks passed` : "",
   ].filter(Boolean);
   if (facts.length) body.append(h("p", { class: "field-help", text: facts.join(" · ") }));
-  extra.append(h("div", { class: "actions" }, stop));
+  actions.append(stop);
   if (c.canContinue) body.append(actions);
   body.append(details(`${key}:more`, "Review details", extra, false, "chat-decision-disclosure"), feedbackPanel);
+  if (!c.canContinue) body.append(actions);
   return body;
 }
 
@@ -2960,7 +3096,12 @@ function runCommands(run, result = {}) {
   if (result.budgetPause) add("budget", "Increase budget", () => openBudgetIncrease(run, result.budgetPause));
   if (!state.resuming.has(id)) {
     if (result.canResumeProjectCheck || !result.latestRevisionId && !run.cleanedUp && ["stopped", "running"].includes(run.status)) {
-      add("resume", "Resume run", () => resumeRun(id));
+      const saved = result.handoff?.uncommittedCount;
+      const stage = run.stages.at(-1)?.name;
+      const hint = run.pausedAfter ? `Continue after ${stageLabel(run.pausedAfter)} using its saved result.` :
+        [saved > 0 ? `This worktree contains ${saved} ${saved === 1 ? "file" : "files"} with saved edits.` : "Shipyard will use the saved worktree.",
+          stage ? `The last step was ${stageLabel(stage)}.` : ""].filter(Boolean).join(" ");
+      add("resume", "Resume run", () => resumeRun(id), hint);
     }
     if (result.canFixRevision && result.savedEditsCheck !== "passed") add("repair", "Retry repair", () => resumeRun(id, "fix"));
     if (result.recheckStage && result.savedEditsCheck === "passed") add("continue", "Continue this run", () => resumeRun(id, "recheck"));
@@ -4418,7 +4559,9 @@ function renderChatControls() {
     { ...stage, status: run.finishedAt ? "skipped" : conditionalChatStages.has(stage.name) ? "conditional" : "queued" }) : actual;
   const status = run?.id ? runStatus(run) : "starting";
   const result = run?.finishedAt && !run.deployment && completionLabel(run) ? finishedResult(run.id) : null;
-  renderChatRunUpdate(run, run ? runSummary(run, result) : null);
+  const summary = run ? runSummary(run, result) : null;
+  renderRunControls(run, status, summary, result);
+  renderChatRunUpdate(run, summary);
   const expanded = state.runDetailsOpen;
   const contextKey = JSON.stringify([runId, title, request, run?.target, status, stages, expanded]);
   if (chat.contextKey !== contextKey) {

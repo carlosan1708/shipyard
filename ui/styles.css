@@ -655,6 +655,27 @@ body:has(.chat:not([hidden])) .inbox-toggle,
 }
 
 .chat-heading { justify-content: space-between; }
+.run-controls {
+  flex: 1 1 100%;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.run-control-facts, .run-control-actions, .inbox-results-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.run-control-facts { font-size: 13px; overflow-wrap: anywhere; }
+.run-control-branch { color: var(--muted); }
+.run-control-status { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.inbox-results-heading { justify-content: space-between; }
 .chat-heading-actions { position: relative; }
 
 .chat-heading h1 { font-size: clamp(18px, 2vw, 23px); }
