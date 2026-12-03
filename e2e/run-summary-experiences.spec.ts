@@ -93,7 +93,9 @@ test("run controls stay available above the conversation and can request a pause
   scenario.snapshot([running.id]);
   const actions: string[] = [];
   await page.route("**/api/runs/controlled-run/control", async (route) => {
-    actions.push(route.request().postDataJSON().action);
+    const action = route.request().postDataJSON().action;
+    actions.push(action);
+    scenario.emit({ type: "pause-request", runId: running.id, requested: action === "pause-after-step" });
     await route.fulfill({ json: { ok: true } });
   });
   await scenario.open(running.id);
@@ -121,7 +123,7 @@ test("workflow changes lead to GitHub checks and keep local results in their own
   scenario.save(run);
   await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({ json: {
     canPreview: true,
-    publish: { pullRequestUrl: "https://github.com/example/sample/pull/3" },
+    publish: { pushed: true, pullRequestUrl: "https://github.com/example/sample/pull/3" },
     handoff: { head, fileCount: 1, uncommittedCount: 0, files: [{ path: ".github/workflows/ci.yml", status: "M" }] },
   } }));
   await scenario.open(run.id);
@@ -138,6 +140,23 @@ test("workflow changes lead to GitHub checks and keep local results in their own
   await inbox.click();
   await page.getByRole("button", { name: "Mark all read" }).click();
   await expect(page.getByRole("region", { name: "Run results" })).toBeHidden();
+});
+
+test("previous checks are not shown as verification of the current workflow commit", async ({ scenario, page }) => {
+  const run = scenario.record("unpushed-workflow", "passed");
+  run.verification = { head, checks: [{ ...gate, code: 0 }], editsDigest: "previous-edits" };
+  scenario.save(run);
+  await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({ json: {
+    publish: { pushed: false, pullRequestUrl: "https://github.com/example/sample/pull/3" },
+    handoff: { head, fileCount: 1, uncommittedCount: 0, files: [{ path: ".github/workflows/ci.yml", status: "M" }] },
+  } }));
+  await scenario.open(run.id);
+  const { update } = openRunControls(page);
+  await expect(update.getByRole("button", { name: "Push branch" })).toBeVisible();
+  await expect(update).toContainText("No checks recorded.");
+  await page.getByRole("region", { name: "Run controls" }).getByRole("button", { name: "Checks", exact: true }).click();
+  await expect(page.getByText("No automated checks were recorded.")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Open GitHub checks" })).toHaveCount(0);
 });
 
 test("a quiet mobile run explains waiting, without turning an unread result into an approval", async ({ scenario, page }) => {
@@ -169,7 +188,9 @@ test("a quiet mobile run explains waiting, without turning an unread result into
   };
   scenario.snapshot([running.id], [item]);
   scenario.emit({ type: "inbox", item });
-  await expect(update.getByRole("heading", { name: "Waiting for your input", exact: true })).toBeVisible();
+  const decision = page.getByRole("region", { name: "Run controls" }).getByRole("button", { name: "Answer question" });
+  await expect(update).toBeHidden();
+  await decision.click();
   await expect(page.getByRole("log", { name: "Conversation" }).getByRole("region", { name: "Run decisions" }))
     .toContainText("Which accent color should the design use?");
   await expect(inbox).toHaveAttribute("title", /^1 waiting for your input.*1 completed run updates?$/);

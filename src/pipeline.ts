@@ -849,6 +849,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
       if (!cloudRelease.passed) return finish("failed");
     }
     if (kind === "bug") {
+      pauseBeforeStage(run, deps.control, ["bug-verification"]);
       const head = run.stages.findLast((stage) => stage.commit)?.commit ?? baseSha;
       log("▸ bug verification · comparing the original and final commits");
       run.bugVerification = await verifyBugFix(run, head, deps.config.worktreeRoot, deps.gateTimeoutMs, deps.control?.stopSignal);
@@ -922,21 +923,24 @@ function budgetReached(run: RunRecord, stage: StageName): BudgetReachedError {
 }
 
 function pauseBeforeStage(run: RunRecord, control: RunControl | undefined, next: string[]) {
-  if (!control?.pauseRequested || control.stopped) return;
+  if (control?.stopped) throw new RunStoppedError();
+  if (!control?.pauseRequested) return;
   const last = run.stages.at(-1);
   if (!last || next.includes(last.name) || !["passed", "failed"].includes(last.status)) return;
-  run.pausedAfter = last.name;
+  run.pausedAfter = last.parallel ? "parallel reviews" : last.name;
   throw new RunStoppedError();
 }
 
 async function runParallelReviews(specs: [StageSpec, StageSpec], run: RunRecord, deps: StageDeps) {
+  const stages = specs.map(({ name }) => name);
+  pauseBeforeStage(run, deps.control, stages);
   const abort = new AbortController();
-  const group: ParallelReviews = { signal: abort.signal, active: new Set(specs.map(({ name }) => name)), reserved: new Map() };
+  const group: ParallelReviews = { signal: abort.signal, active: new Set(stages), reserved: new Map() };
   const head = await git(["rev-parse", "HEAD"], run.worktree);
   const snapshots: Awaited<ReturnType<typeof detachedWorktree>>[] = [];
   try {
     for (const _ of specs) snapshots.push(await withRepoLock(run.repo, () => detachedWorktree(run.repo, deps.config.worktreeRoot, head)));
-    pauseBeforeStage(run, deps.control, specs.map(({ name }) => name));
+    pauseBeforeStage(run, deps.control, stages);
     const results = await Promise.allSettled(specs.map((spec, i) => runStage({ ...spec, isolated: { worktree: snapshots[i]!.worktree, group } }, run, deps)
       .catch((error) => { abort.abort(); throw error; })
       .finally(() => { group.active.delete(spec.name); group.reserved.delete(spec.name); })));

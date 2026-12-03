@@ -394,6 +394,7 @@ function targetHasE2E(run) {
 
 function completionLabel(run) {
   if (run.deployment) return run.finishedAt ? DEPLOYMENT_PHASE_LABEL[run.deployment.phase] : undefined;
+  if (run.status === "stopped" && run.pausedAfter) return "Run paused";
   return { passed: "Run completed", failed: "Run failed", stopped: "Run stopped", error: "Run ended with an error" }[run.status];
 }
 
@@ -759,7 +760,7 @@ function renderMeta() {
   const meta = $("meta");
   meta.replaceChildren();
   if (state.config?.demo) meta.append(h("span", { class: "pill s-waiting", text: "Demo mode · scripted agents, no provider usage" }));
-  const requests = state.inbox.size + activeReferenceAlerts().length + pendingDeployments().length;
+  const requests = state.inbox.size + pendingDeployments().length;
   const updates = unreadResults().length;
   const n = requests;
   const label = [requests ? `${requests} waiting for your input` : "", updates ? `${updates} completed run updates` : ""].filter(Boolean).join(" · ");
@@ -849,7 +850,7 @@ function runItem({ id, title, status, meta, badge, live }) {
     h(
       "button",
       { type: "button", class: `run-item${id === state.selected ? " selected" : ""}`, onclick: () => select(id), "aria-current": id === state.selected ? "true" : null },
-      h("span", { class: `run-dot s-${status}`, title: STATUS_LABEL[status] ?? status }),
+      h("span", { class: `run-dot s-${status}`, title: run.pausedAfter ? "Paused" : STATUS_LABEL[status] ?? status }),
       h("span", { class: "run-title", text: title || "(untitled)" }),
       badge ? h("span", { class: "count has", title: "Needs your answer", text: String(badge) }) : h("span"),
       h("span", { class: "run-meta", text: meta }),
@@ -954,7 +955,7 @@ function renderDetail() {
   const panel = $("chat-context");
   const scroll = panel.scrollTop;
   root.replaceChildren(
-    h("div", { class: "run-detail-brief" },
+    summary.action?.decisionId ? null : h("div", { class: "run-detail-brief" },
       summary.description ? h("p", { text: summary.description }) : null,
       summary.change || summary.checks ? h("p", { class: "run-detail-facts", text: [summary.change, summary.checks].filter(Boolean).join(" ") }) : null,
       h("div", { class: "run-next-step" }, h("strong", { text: "Next step" }), h("p", { text: summary.next })),
@@ -1004,7 +1005,8 @@ function renderRunControls(run, status, summary, result) {
   const latest = stopping ? "Stopping run…" : pauseRequested ? "Pause requested. Shipyard will stop before the next step." :
     !decision && activity ? runActivityLabel(activity) : "";
   const hasHandoff = Boolean(result?.handoff);
-  const key = run ? JSON.stringify([run.id, run.target, run.branch, phase, latest, active, stopping, pauseRequested, pausePending, decision, hasHandoff]) : "";
+  const canRevise = run?.status === "passed" && result?.canGiveFeedback;
+  const key = run ? JSON.stringify([run.id, run.target, run.branch, phase, latest, active, stopping, pauseRequested, pausePending, decision, hasHandoff, canRevise]) : "";
   if (bar.dataset.snapshot === key) return;
   bar.dataset.snapshot = key;
   bar.hidden = !run;
@@ -1020,12 +1022,13 @@ function renderRunControls(run, status, summary, result) {
       active ? [
         button("stop", "Stop run", () => useRunUpdateAction(run, { command: "Stop run" }), { disabled: stopping }),
         button("pause", pauseRequested ? "Cancel pause" : "Pause after this step",
-          () => requestRunPause(run.id, !pauseRequested), { disabled: stopping || pausePending }),
+          () => requestRunPause(run.id, !pauseRequested), { disabled: stopping, "aria-disabled": pausePending ? "true" : undefined }),
         button("steer", "Steer run", () => openRunControl(run.id), { disabled: stopping }),
       ] : null,
       button("activity", "Activity", () => openRunPanel(run, "activity")),
       hasHandoff ? [button("changes", "Changes", () => openRunPanel(run, "changes")),
         button("checks", "Checks", () => openRunPanel(run, "checks"))] : null,
+      canRevise ? button("revise", "Request changes", () => openFeedback(run)) : null,
     ) : null,
   ].filter(Boolean) : []));
   if (focusedAction) bar.querySelector(`[data-control="${CSS.escape(focusedAction)}"]`)?.focus({ preventScroll: true });
@@ -1034,11 +1037,9 @@ function renderRunControls(run, status, summary, result) {
 async function requestRunPause(id, requested) {
   if (state.pausePending.has(id)) return;
   state.pausePending.add(id);
-  // Keep the clicked button focused while the request is in flight.
+  schedule("detail");
   try {
     await api(`/api/runs/${id}/control`, { method: "POST", body: { action: requested ? "pause-after-step" : "cancel-pause" } });
-    if (requested && state.active.has(id)) state.pauseRequested.add(id);
-    else state.pauseRequested.delete(id);
   } catch (error) {
     toast(error.message, true);
   } finally {
@@ -1132,14 +1133,13 @@ function finishedResult(runId) {
 function runSummaryChecks(run, result) {
   if (state.verificationPending.has(run.id) || result.savedEditsCheck === "checking") return "Checks are running.";
   const savedEdits = result.handoff?.uncommittedCount > 0;
-  const checkedEdits = ["passed", "failed"].includes(result.savedEditsCheck);
+  const verification = currentRunVerification(run, result);
+  const checkedEdits = Boolean(verification?.editsDigest);
   if (savedEdits && !checkedEdits) return "The saved edits still need to be checked.";
   const gates = (run.stages ?? []).flatMap((stage) => stage.attempts.at(-1)?.gates ?? []);
   const latest = new Map(gates.map((gate) => [gate.command, gate]));
-  if (checkedEdits || (run.verification?.head === result.handoff?.head && result.handoff?.uncommittedCount === 0)) {
-    for (const gate of run.verification?.checks ?? []) latest.set(gate.command, gate);
-  }
   if (run.browserCheck && !savedEdits) latest.set(run.browserCheck.command, run.browserCheck);
+  for (const gate of verification?.checks ?? []) latest.set(gate.command, gate);
   const passed = [...latest.values()].filter(gateOk).length;
   const docker = [...latest.values()].filter((gate) => gate.runner === "docker").length;
   const skipped = [...latest.values()].reduce((count, gate) => count + Number(gate.outputTail?.match(/^# skipped\s+(\d+)/m)?.[1] ?? 0), 0);
@@ -1148,7 +1148,16 @@ function runSummaryChecks(run, result) {
   return `${passed} of ${latest.size} recorded checks passed.${environment}${skipped ? ` ${skipped} tests skipped.` : ""}`;
 }
 
+function currentRunVerification(run, result) {
+  const verification = run.verification;
+  if (!verification) return undefined;
+  if (verification.editsDigest) return ["passed", "failed"].includes(result.savedEditsCheck) ? verification : undefined;
+  const handoff = result.handoff;
+  if (handoff?.head && handoff.uncommittedCount === 0 && handoff.head === verification.head) return verification;
+}
+
 function githubChecksUrl(result) {
+  if (!result.publish?.pushed) return undefined;
   const match = result.publish?.pullRequestUrl?.match(/^(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+)\/?$/i);
   return match ? `${match[1]}/checks` : undefined;
 }
@@ -1303,8 +1312,13 @@ function runSummary(run, result) {
   }
   if (status === "passed" && workflowOnly(result)) {
     const href = githubChecksUrl(result);
-    return { ...summary, next: "This run changed GitHub workflows. Review their checks before merging.",
-      action: href ? { label: "Open GitHub checks", href } : { label: "View checks", panel: "checks" } };
+    if (href) return { ...summary, next: "Review the GitHub workflow results before merging.", action: { label: "Open GitHub checks", href } };
+    if (result.publish?.canDraftPullRequest && !result.publish.pullRequestUrl && !result.publish.closedPullRequestUrl) {
+      return { ...summary, next: "Open a draft pull request to run the changed workflows on GitHub.",
+        action: { label: "Review draft pull request", draftReview: "create" } };
+    }
+    if (result.publish && !result.publish.pushed) return offer("Push branch", "Push branch", "Publish this commit to GitHub before reviewing its checks.");
+    return { ...summary, next: "GitHub checks for this commit are unavailable here.", action: { label: "View local checks", panel: "checks" } };
   }
   if (status === "passed" && (result.canPreview || result.previewUrl)) {
     return offer("Preview the changes", "Open local preview",
@@ -1314,7 +1328,6 @@ function runSummary(run, result) {
     return offer("Open local app", "Open local app", "Open the app to try this version.");
   }
   if (status === "passed" && result.localApp?.starting) return { ...summary, next: "The local app is starting." };
-  if (status === "passed" && result.canRunLocally) return offer("Run locally", "Run locally", "Start the app to try this version.");
   if (status === "passed" && saved) return { ...summary, next: "Review the saved edits before sharing this version." };
   return { ...summary, next: status === "passed" ? "Review the changed files or request a revision." : "Open Run details to see where the run stopped.",
     action: status === "passed" && result.handoff ? { label: "View changes", panel: "changes" } : undefined };
@@ -1330,8 +1343,7 @@ function placeChatRunUpdate(region, runId) {
 function renderChatRunUpdate(run, summary) {
   const region = $("chat-run-update");
   placeChatRunUpdate(region, chat.runId);
-  const canRevise = run?.status === "passed" && state.results.get(run.id)?.canGiveFeedback;
-  const key = summary ? JSON.stringify([chat.runId, summary, canRevise]) : "";
+  const key = summary ? JSON.stringify([chat.runId, summary]) : "";
   if (region.dataset.snapshot === key) return;
   region.dataset.snapshot = key;
   const focus = region.contains(document.activeElement);
@@ -1349,7 +1361,6 @@ function renderChatRunUpdate(run, summary) {
       action && !action.decisionId ? chatButton(action.label, () => useRunUpdateAction(run, action),
         { class: "btn btn-primary btn-sm" }) : null,
     summary.reviewFeedback ? chatButton("Fix review findings", () => openFeedback(run, summary.reviewFeedback)) : null,
-    canRevise ? chatButton("Request changes", () => openFeedback(run)) : null,
   ].filter(Boolean) : []));
   if (focus) region.querySelector("h2")?.focus({ preventScroll: true });
   if (summary && following && region === region.parentElement.lastElementChild) region.scrollIntoView({ block: "nearest" });
@@ -1409,19 +1420,19 @@ async function useRunUpdateAction(run, action) {
   } else chat.runAction = draft;
   if (chat.runAction === draft) {
     renderRunAction();
-    $("chat-run-action").scrollIntoView({ block: "nearest" });
+    const region = $("chat-run-action");
+    region.querySelector("h3")?.focus({ preventScroll: true });
+    region.scrollIntoView({ block: "nearest" });
   }
 }
 
 function runResult(run, result, recovery) {
   const commits = run.stages.filter((stage) => stage.commit).length;
   const latest = new Map(run.stages.flatMap((stage) => stage.attempts.at(-1)?.gates ?? []).map((gate) => [gate.command, gate]));
-  if (run.verification && (["passed", "failed"].includes(result.savedEditsCheck) ||
-      run.verification.head === result.handoff?.head && result.handoff?.uncommittedCount === 0)) {
-    for (const gate of run.verification.checks) latest.set(gate.command, gate);
-  }
+  const verification = currentRunVerification(run, result);
   const browserCheck = run.browserCheck ?? latest.get("Chrome browser check (desktop and phone)");
   if (browserCheck) latest.set(browserCheck.command, browserCheck);
+  for (const gate of verification?.checks ?? []) latest.set(gate.command, gate);
   const gates = [...latest.values()];
   const passed = gates.filter(gateOk).length;
   const publication = result.publish;
@@ -1441,7 +1452,7 @@ function runResult(run, result, recovery) {
     !recovery && run.error ? h("p", { class: "run-result-error", text: run.error }) : null,
     h("p", { text: [
       result.handoff?.uncommittedCount > 0 ? runSummaryChecks(run, result) :
-        gates.length ? `${passed}/${gates.length} recorded checks passed` : "No recorded checks",
+        gates.length ? `${passed}/${gates.length} checks passed during the run` : "No recorded checks",
       run.cleanedUp ? "Empty worktree removed" : result.handoff?.uncommittedCount ?
         `${result.handoff.uncommittedCount} file${result.handoff.uncommittedCount === 1 ? "" : "s"} with saved edits` : `${commits} local commit${commits === 1 ? "" : "s"}`,
     ].join(" · ") }),
@@ -1554,8 +1565,9 @@ function reportSections(text) {
 
 function renderHandoff(run, result, checks) {
   const info = result.handoff;
-  const verifiedEdits = ["passed", "failed"].includes(result.savedEditsCheck);
-  const verifiedHead = info?.uncommittedCount === 0 && info.head && run.verification?.head === info.head;
+  const verification = currentRunVerification(run, result);
+  const verifiedEdits = Boolean(verification?.editsDigest);
+  const verifiedHead = verification && !verifiedEdits ? verification.head : undefined;
   const stale = info?.uncommittedCount > 0 && !verifiedEdits;
   const github = githubChecksUrl(result);
   const reports = run.stages.filter((stage) => stage.name !== "orchestrate" && stage.name !== "plan")
@@ -1601,14 +1613,15 @@ function renderHandoff(run, result, checks) {
       h("h3", { id: "run-handoff-checks", tabindex: "-1", text: "Project checks" }),
       h("p", { class: "field-help", text: stale ? "Saved edits still need to be checked. These are earlier results." :
         verifiedEdits ? "The saved edits were rechecked. Earlier stage results are also listed below." :
-          verifiedHead ? `Includes local verification of ${info.head.slice(0, 8)}.` : "These checks were recorded locally during the run." }),
+          verifiedHead ? `Includes local verification of ${verifiedHead.slice(0, 8)}.` : "These checks were recorded locally during the run." }),
       checks.size ? h("ul", {}, [...checks.values()].map((gate) => h("li", {},
         h("span", { class: `handoff-check ${gateOk(gate) ? "is-pass" : "is-fail"}`, text: gateOk(gate) ? gate.expectFailure ? "Reproduced" : "Passed" : "Failed" }),
-        gate.command, (verifiedEdits || verifiedHead) && run.verification?.checks.includes(gate) ? " · rechecked" : null,
+        gate.command, h("span", { class: "field-help", text: checkSource(run, gate, verification) }),
         !gateOk(gate) && gate.outputTail ? details(`${run.id}:check:${gate.command}`, "Check output", h("pre", { class: "browser-check-output", text: gate.outputTail })) : null,
       ))) : h("p", { class: "muted", text: "No automated checks were recorded." }),
       inspections.length ? details(`${run.id}:browser-inspections`, "Agent browser inspections", h("ul", {}, inspections.map((label) => h("li", { text: label })))) : null,
-      github ? h("a", { class: "btn btn-sm", href: github, target: "_blank", rel: "noopener noreferrer", text: "Open GitHub checks" }) : null,
+      github ? h("div", {}, h("p", { class: "field-help", text: info?.head ? `GitHub checks for ${info.head.slice(0, 8)}` : "GitHub checks" }),
+        h("a", { class: "btn btn-sm", href: github, target: "_blank", rel: "noopener noreferrer", text: "Open GitHub checks" })) : null,
       result.recheckStage && stale && !state.verificationPending.has(run.id) ?
         chatButton("Check saved edits", () => useRunUpdateAction(run, { command: "Check saved edits" })) : null,
     ),
@@ -1630,6 +1643,12 @@ function renderHandoff(run, result, checks) {
       !pending.length && !agentPending.length && !referenceGaps.length ? h("p", { class: "muted", text: "No additional items." }) : null,
     ),
   );
+}
+
+function checkSource(run, gate, verification) {
+  if (verification?.checks.includes(gate)) return verification.editsDigest ? "Rechecked on the saved edits" : `Rechecked on commit ${verification.head.slice(0, 8)}`;
+  const stage = run.stages.findLast(({ attempts }) => attempts.at(-1)?.gates.includes(gate));
+  return stage ? `Recorded during ${stageLabel(stage.name)}` : "Recorded by Shipyard";
 }
 
 async function checkRunBrowser(runId) {
@@ -2276,7 +2295,7 @@ function checkpointBody(item, send) {
       : "This step needs another attempt. Review the details, then add feedback to retry or stop the run." }));
   }
   if (c.canContinue && c.stage === "plan" && c.outcome === "passed") {
-    body.append(h("p", { class: "field-help", text: "Approving starts implementation in this repository." }));
+    body.append(h("p", { class: "field-help", text: "Approve the plan to let implementation proceed in this repository." }));
   }
   if (c.expectedBehavior) body.append(h("p", {}, h("strong", { text: "Expected behavior" }), ` · ${c.expectedBehavior}`));
   if (c.summary?.trim()) extra.append(accessBlocked ? section("report", `Agent report · attempt ${c.attempt}`, md(c.summary.trim(), "summary")) :
@@ -2293,6 +2312,7 @@ function checkpointBody(item, send) {
     const failures = c.gates.filter((gate) => !gateOk(gate));
     const detail = failures[0] ?? c.gates.find((gate) => gate.expectFailure && gate.code !== 0);
     const title = failures.length ? `Checks (${failures.length} failed)` : `Checks (${c.gates.length} passed)`;
+    if (failures.length) body.append(h("p", { class: "field-help", text: `Failed check · ${gateLabel(failures[0])}` }));
     extra.append(section("checks", title,
       h("ul", { class: "gates" }, c.gates.map((gate) => h("li", { class: gateOk(gate) ? "ok" : "bad", text: gateLabel(gate) }))),
       detail ? h("pre", { class: "code", text: detail.outputTail.trim().split("\n").slice(-15).join("\n") }) : null,
@@ -3181,7 +3201,7 @@ function renderRunAction() {
   const launch = draft.outcome?.link ? h("a", { class: "btn btn-sm", href: draft.outcome.link,
     target: "_blank", rel: "noopener noreferrer", text: draft.outcome.linkLabel }) : null;
   region.replaceChildren(
-    h("h3", { text: draft.label }),
+    h("h3", { text: draft.label, tabindex: "-1" }),
     ...[draft.outcome?.text ?? draft.hint].filter(Boolean).map((message) =>
       h("p", { text: message, role: draft.outcome?.error ? "alert" : "status" })),
     h("div", { class: "actions" },
@@ -4561,7 +4581,7 @@ function renderChatControls() {
   const result = run?.finishedAt && !run.deployment && completionLabel(run) ? finishedResult(run.id) : null;
   const summary = run ? runSummary(run, result) : null;
   renderRunControls(run, status, summary, result);
-  renderChatRunUpdate(run, summary);
+  renderChatRunUpdate(run, summary?.action?.decisionId ? null : summary);
   const expanded = state.runDetailsOpen;
   const contextKey = JSON.stringify([runId, title, request, run?.target, status, stages, expanded]);
   if (chat.contextKey !== contextKey) {
@@ -4570,7 +4590,7 @@ function renderChatControls() {
     context.classList.toggle("show-details", expanded);
     $("run-overview").replaceChildren(...(run ? [
       h("div", { class: "chat-context-meta" }, h("span", { class: "chat-context-repo", text: run.target }),
-        h("span", { class: `pill s-${status}`, text: status === "passed" ? "Complete" : STATUS_LABEL[status] ?? status })),
+        h("span", { class: `pill s-${status}`, text: status === "passed" ? "Complete" : run.pausedAfter ? "Paused" : STATUS_LABEL[status] ?? status })),
       h("h2", { class: "chat-context-title", text: title || "Run progress", title: request }),
       expanded || run.finishedAt ? null : chatTimeline(stages),
       h("div", { class: "chat-context-actions" },

@@ -803,7 +803,6 @@ body:has(.chat:not([hidden])) .inbox-toggle,
 .chat-run-update p { margin: 0; }
 .chat-run-facts, .chat-run-next { color: var(--muted); font-size: 13px; }
 .chat-run-update .btn { justify-self: start; margin-top: 4px; }
-.count.has-updates { color: var(--accent); background: var(--accent-weak); }
 
 .chat-revision {
   display: grid;

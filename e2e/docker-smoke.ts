@@ -99,7 +99,7 @@ test("Stop run in chat removes that run's live Docker container", async ({ page,
     const composer = page.getByRole("textbox", { name: "Message", exact: true });
     await composer.fill("Stop this run");
     await composer.press("Enter");
-    await chat.getByRole("region", { name: "Run action" }).getByRole("button", { name: "Stop run", exact: true }).click();
+    await chat.getByRole("region", { name: "Run action" }).getByRole("button", { name: "Confirm stop", exact: true }).click();
     await expect(chat.getByRole("heading", { name: "Run stopped", exact: true })).toBeVisible({ timeout: 20_000 });
     await expect.poll(async () => {
       const { stdout } = await docker("docker", ["container", "ls", "--all", "--quiet", "--filter", `id=${id}`], { timeout: 8_000 });
