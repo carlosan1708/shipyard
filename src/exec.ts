@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { checkCommand } from "./guards.ts";
 import { SHIPYARD_ROOT, type DockerChecks } from "./config.ts";
-import { DOCKER_CHECK_ERROR, dockerProjectCheck } from "./docker-check.ts";
+import { DOCKER_CHECK_ERROR, dockerProjectCheck, type DockerCheckObserver } from "./docker-check.ts";
 
 const execFileAsync = promisify(execFile);
 const MAC_GATE_BROWSERS = [
@@ -74,8 +74,9 @@ export function isProjectCheckSandboxError(message: string | undefined): boolean
  * Run a shell command (a gate) and capture stdout+stderr together.
  * Runs in its own process group so a hung test server is killed on timeout.
  */
-export function sh(command: string, cwd: string, timeoutMs?: number, signal?: AbortSignal, docker?: DockerChecks): Promise<ExecResult> {
-  if (docker) return dockerProjectCheck(command, cwd, docker, timeoutMs, signal);
+export function sh(command: string, cwd: string, timeoutMs?: number, signal?: AbortSignal, docker?: DockerChecks,
+  observer?: DockerCheckObserver): Promise<ExecResult> {
+  if (docker) return dockerProjectCheck(command, cwd, docker, timeoutMs, signal, undefined, observer);
   const windows = process.platform === "win32";
   const program = windows ? process.env.ComSpec || "cmd.exe" : "/bin/sh";
   const args = windows ? ["/d", "/s", "/v:off", "/c", `"${command}"`] : ["-c", command];

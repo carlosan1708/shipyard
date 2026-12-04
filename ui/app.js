@@ -22,8 +22,8 @@ const roleLabel = (role) => ({ orchestrator: "Orchestrator", "ui-ux": "UI/UX spe
 const KIND_LABEL = { feature: "Feature", bug: "Bug fix", deps: "Dependency update" };
 const KIND_SHORT = { feature: "ship", bug: "fix", deps: "deps" };
 const DEPLOYMENT_PHASE_LABEL = { verifying: "Checking deployment", approval: "Awaiting approval", publishing: "Publishing", published: "Published", failed: "Deployment failed", cancelled: "Cancelled" };
-const DEPLOYMENT_PROVIDERS = { firebase: "Firebase Hosting", aws: "AWS", azure: "Azure" };
-const DEPLOYMENT_ACTIONS = { "firebase-release": "firebase", "aws-release": "aws", "azure-release": "azure" };
+const DEPLOYMENT_PROVIDERS = { firebase: "Firebase Hosting", aws: "AWS", azure: "Azure", "cloud-run": "Cloud Run" };
+const DEPLOYMENT_ACTIONS = { "firebase-release": "firebase", "aws-release": "aws", "azure-release": "azure", "cloud-run-release": "cloud-run" };
 const deploymentPending = new Set();
 
 /** The triage gate expects the project test command to fail. */
@@ -62,11 +62,16 @@ const state = {
   buffers: new Map(), // runId -> events that arrived while its history was loading
   lastActivity: new Map(), // runId -> last tool/text event
   stageActivity: new Map(), // runId -> each active agent's latest activity
+  pauseRequested: new Set(),
+  pausePending: new Set(),
   starting: new Map(), // runId -> request and repository, until its first record arrives
   open: new Map(), // <details> open state, so re-renders keep what you expanded
   selected: null,
   runDetailsOpen: false,
   showArchived: false,
+  runSelection: null,
+  runBulkBusy: false,
+  runBulkStatus: "",
   stopping: new Set(),
   resuming: new Set(),
   results: new Map(),
@@ -81,6 +86,8 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+const dockerSetup = { status: null, checking: null, starting: false, error: "" };
+const chatSearch = { query: "", results: [], pending: false, error: "", timer: null, request: null };
 
 // ── DOM helper ───────────────────────────────────────────
 
@@ -392,6 +399,7 @@ function targetHasE2E(run) {
 
 function completionLabel(run) {
   if (run.deployment) return run.finishedAt ? DEPLOYMENT_PHASE_LABEL[run.deployment.phase] : undefined;
+  if (run.status === "stopped" && run.pausedAfter) return "Run paused";
   return { passed: "Run completed", failed: "Run failed", stopped: "Run stopped", error: "Run ended with an error" }[run.status];
 }
 
@@ -453,10 +461,12 @@ async function loadState() {
   state.codexEfforts = s.codexEfforts;
   state.roles = s.roles;
   state.targets = s.targets;
+  if (!dockerSetup.status) void refreshDockerReadiness();
   if (state.config.canAddTargets) void refreshLocalRepos();
   state.runs = new Map(s.runs.map((r) => [r.id, r]));
   state.results.clear();
   state.active = new Set(s.active);
+  state.pauseRequested = new Set(s.pauseRequested ?? []);
   state.inbox = new Map(s.inbox.map((i) => [i.id, i]));
   state.referenceDrafts = new Map((s.referenceHandoffs ?? []).map(({ runId, url, status }) => [referenceKey(runId, url), status]));
   if ($("new-run-dialog").open) {
@@ -467,6 +477,60 @@ async function loadState() {
   schedule();
   if (state.selected) loadEvents(state.selected);
   if ($("reference-handoff-dialog").open) void refreshReferenceHandoff();
+}
+
+function renderDockerReadiness() {
+  const { status, checking, starting, error } = dockerSetup;
+  const panel = $("docker-readiness");
+  panel.hidden = !status || status.state === "not-required" || status.state === "ready" && !starting;
+  if (panel.hidden) return;
+  const project = status.targets.length === 1 ? status.targets[0] : `${status.targets.length} configured projects`;
+  $("docker-title").textContent = starting ? "Starting Docker Desktop" : status.state === "missing" ? "Docker needs to be installed" :
+    status.state === "windows" ? "Docker needs Linux containers" : "Docker is unavailable";
+  $("docker-detail").textContent = error || (starting ? "Waiting for the Linux engine to become ready." :
+    status.state === "windows" ? `Switch to a Linux engine to run checks for ${project}.` :
+      status.state === "missing" ? `Install Docker to run checks for ${project}.` : `Start Docker to run checks for ${project}.`);
+  $("docker-start").hidden = !status.canStartDesktop && !starting;
+  $("docker-start").disabled = Boolean(checking || starting);
+  $("docker-install").hidden = status.state !== "missing";
+  $("docker-recheck").disabled = Boolean(checking || starting);
+}
+
+function refreshDockerReadiness() {
+  if (dockerSetup.checking) return dockerSetup.checking;
+  dockerSetup.checking = api("/api/docker").then((status) => {
+    dockerSetup.status = status;
+    if (status.state === "ready") dockerSetup.error = "";
+    return status;
+  }).catch(() => null).finally(() => {
+    dockerSetup.checking = null;
+    renderDockerReadiness();
+  });
+  renderDockerReadiness();
+  return dockerSetup.checking;
+}
+
+async function startDockerFromDashboard() {
+  if (dockerSetup.starting) return;
+  dockerSetup.starting = true;
+  dockerSetup.error = "";
+  renderDockerReadiness();
+  try {
+    await api("/api/docker", { method: "POST" });
+    const deadline = Date.now() + 90_000;
+    do {
+      const status = await refreshDockerReadiness();
+      if (status?.state === "ready") { toast("Docker is ready for project checks."); return; }
+      if (status?.state === "windows" || status?.state === "not-required") return;
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    } while (Date.now() < deadline);
+    dockerSetup.error = "Docker is taking longer to start. Check Docker Desktop, then try again.";
+  } catch (error) {
+    dockerSetup.error = error.message;
+  } finally {
+    dockerSetup.starting = false;
+    renderDockerReadiness();
+  }
 }
 
 async function readAttachments(input) {
@@ -529,8 +593,13 @@ async function loadEvents(runId) {
   }
 }
 
-const isRunActivity = (event) => ["tool", "text", "gate_start", "attempt_start"].includes(event.type);
+const DOCKER_PHASE_LABEL = Object.freeze({ snapshot: "Preparing the checkout for Docker", image: "Checking the Docker image",
+  pull: "Downloading the Docker image", setup: "Installing dependencies in Docker", test: "Running tests in Docker", cleanup: "Cleaning up the Docker container" });
+const isRunActivity = (event) => ["tool", "text", "gate_start", "attempt_start", "gate_resume", "docker_progress", "docker_result"].includes(event.type);
 function runActivityLabel(event) {
+  if (event.type === "docker_progress") return DOCKER_PHASE_LABEL[event.phase] ?? "Running a Docker check";
+  if (event.type === "docker_result") return `Docker check ${event.outcome}`;
+  if (event.type === "gate_resume") return "Resuming the check on the saved edits";
   if (event.type === "gate_start") return `Running check${event.runner === "docker" ? " in Docker" : ""} · ${event.command}`;
   if (event.type === "attempt_start") return `Starting ${event.stage} · attempt ${event.attempt}`;
   if (event.type === "text") return "Agent update";
@@ -653,6 +722,7 @@ function connect() {
   });
   on("targets", ({ targets }) => {
     state.targets = targets;
+    void refreshDockerReadiness();
     if (state.config?.canAddTargets) void refreshLocalRepos();
     if ($("new-run-dialog").open) {
       fillTargets();
@@ -663,7 +733,13 @@ function connect() {
   on("active", ({ runIds }) => {
     state.active = new Set(runIds);
     for (const id of state.stopping) if (!state.active.has(id)) state.stopping.delete(id);
+    for (const id of state.pauseRequested) if (!state.active.has(id)) state.pauseRequested.delete(id);
     schedule();
+  });
+  on("pause-request", ({ runId, requested }) => {
+    if (requested) state.pauseRequested.add(runId);
+    else state.pauseRequested.delete(runId);
+    schedule("detail");
   });
   on("chat-web", ({ turnId, activity }) => {
     if (chat.pending?.id === turnId) $("chat-status").textContent = activity === "read" ? "Reading public sources…" : "Searching the web…";
@@ -750,16 +826,15 @@ function renderMeta() {
   const meta = $("meta");
   meta.replaceChildren();
   if (state.config?.demo) meta.append(h("span", { class: "pill s-waiting", text: "Demo mode · scripted agents, no provider usage" }));
-  const requests = state.inbox.size + activeReferenceAlerts().length + pendingDeployments().length;
+  const requests = state.inbox.size + pendingDeployments().length;
   const updates = unreadResults().length;
-  const n = requests + updates;
+  const n = requests;
   const label = [requests ? `${requests} waiting for your input` : "", updates ? `${updates} completed run updates` : ""].filter(Boolean).join(" · ");
   for (const el of [$("inbox-count"), $("inbox-toggle-count")]) {
     el.textContent = n ? String(n) : "";
     el.hidden = !n;
     el.title = label;
     el.classList.toggle("has", requests > 0);
-    el.classList.toggle("has-updates", !requests && updates > 0);
   }
   $("inbox-toggle").title = label || "Inbox";
   if (label) $("inbox-toggle").setAttribute("aria-description", label);
@@ -790,6 +865,7 @@ function updateRunFilters() {
 
 function renderRuns() {
   const list = $("run-list");
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.selectRun : undefined;
   updateRunFilters();
   const repo = $("run-repo-filter").value;
   const statusFilter = $("run-status-filter").value;
@@ -806,9 +882,14 @@ function renderRuns() {
     items.push(runItem({ id, title: firstLine(run.request), status: "starting", meta: `${run.target} · starting…` }));
   }
   const runs = visibleRuns();
+  const selectable = state.runSelection ? runs.filter(canSelectRunForArchive) : [];
+  const eligible = new Set(selectable.map(({ id }) => id));
+  const shown = [];
   for (const run of runs) {
     const status = runStatus(run);
     if (!matches(run, status)) continue;
+    const canSelect = eligible.has(run.id);
+    if (canSelect) shown.push(run.id);
     const waiting = inboxFor(run.id).length;
     const live = state.active.has(run.id) ? state.lastActivity.get(run.id) : null;
     items.push(
@@ -816,16 +897,20 @@ function renderRuns() {
         id: run.id,
         title: firstLine(run.request),
         status,
+        paused: Boolean(run.pausedAfter),
         badge: waiting ? waiting : null,
         meta: run.deployment ? `${run.target} · ${DEPLOYMENT_PROVIDERS[run.deployment.provider]} · ${status === "interrupted" ? "Interrupted" : DEPLOYMENT_PHASE_LABEL[run.deployment.phase]}` :
           `${run.target} · ${KIND_SHORT[run.kind] ?? run.kind} · ${providerLabel(run.provider)} · ${ago(run.createdAt)} · ${usageLabel(run.totals)}`,
         live: live ? runActivityLabel(live) : null,
+        canSelect,
       }),
     );
   }
   const filtered = Boolean(query || repo || statusFilter);
   const empty = filtered ? "No matching runs." : state.showArchived ? "No archived runs." : "No runs yet.";
   list.replaceChildren(...(items.length ? items : [h("li", { class: "list-empty", text: empty })]));
+  if (focused) list.querySelector(`[data-select-run="${CSS.escape(focused)}"]`)?.focus({ preventScroll: true });
+  renderRunBulkTools(shown, selectable);
   const running = state.active.size;
   const summary = filtered ? `${items.length} ${items.length === 1 ? "match" : "matches"}`
     : !state.showArchived && running ? `${running} running` : runs.length ? `${runs.length} total` : "";
@@ -834,14 +919,63 @@ function renderRuns() {
   $("archive-toggle").textContent = state.showArchived ? "Back to runs" : "Archived";
 }
 
-function runItem({ id, title, status, meta, badge, live }) {
+function canSelectRunForArchive(run) {
+  if (state.active.has(run.id) || run.status === "running" || inboxFor(run.id).length || run.deployment?.phase === "approval") return false;
+  return state.showArchived || Boolean(run.finishedAt);
+}
+
+function renderRunBulkTools(shown, selectable) {
+  const selection = state.runSelection;
+  const archiveView = state.showArchived;
+  const busy = state.runBulkBusy;
+  $("run-bulk-tools").hidden = !selection;
+  $("manage-runs").textContent = selection ? "Done" : "Manage runs";
+  $("manage-runs").setAttribute("aria-expanded", String(Boolean(selection)));
+  $("manage-runs").disabled = busy;
+  $("archive-toggle").disabled = busy;
+  if (!selection) return;
+
+  const shownSet = new Set(shown);
+  for (const id of selection) if (!shownSet.has(id)) selection.delete(id);
+  const toggle = $("run-select-shown");
+  toggle.disabled = busy || !shown.length;
+  toggle.checked = shown.length > 0 && selection.size === shown.length;
+  toggle.indeterminate = selection.size > 0 && !toggle.checked;
+  toggle.onchange = () => {
+    selection.clear();
+    if (toggle.checked) for (const id of shown) selection.add(id);
+    renderRuns();
+  };
+  $("run-selection-count").textContent = `${selection.size} selected`;
+  const archive = $("run-archive-selected");
+  archive.textContent = `${archiveView ? "Restore" : "Archive"} selected (${selection.size})`;
+  archive.disabled = busy || !selection.size;
+  archive.onclick = () => updateRunArchive([...selection], !archiveView);
+  const all = $("run-archive-all");
+  all.hidden = archiveView;
+  all.disabled = busy || !selectable.length;
+  all.textContent = `Archive all finished (${selectable.length})`;
+  all.onclick = () => updateRunArchive(selectable.map(({ id }) => id), true);
+  $("run-archive-scope").hidden = archiveView || shown.length === selectable.length;
+  const feedback = $("run-archive-result");
+  feedback.hidden = !state.runBulkStatus;
+  feedback.textContent = state.runBulkStatus;
+}
+
+function runItem({ id, title, status, meta, badge, live, paused, canSelect }) {
   return h(
     "li",
-    {},
+    { class: canSelect ? "run-selectable" : undefined },
+    canSelect ? h("label", { class: "run-selectable-check" }, h("input", { type: "checkbox", "data-select-run": id, "aria-label": `Select ${title || id}`,
+      checked: state.runSelection.has(id), disabled: state.runBulkBusy, onchange: (event) => {
+        if (event.target.checked) state.runSelection.add(id);
+        else state.runSelection.delete(id);
+        renderRuns();
+      } })) : null,
     h(
       "button",
       { type: "button", class: `run-item${id === state.selected ? " selected" : ""}`, onclick: () => select(id), "aria-current": id === state.selected ? "true" : null },
-      h("span", { class: `run-dot s-${status}`, title: STATUS_LABEL[status] ?? status }),
+      h("span", { class: `run-dot s-${status}`, title: paused ? "Paused" : STATUS_LABEL[status] ?? status }),
       h("span", { class: "run-title", text: title || "(untitled)" }),
       badge ? h("span", { class: "count has", title: "Needs your answer", text: String(badge) }) : h("span"),
       h("span", { class: "run-meta", text: meta }),
@@ -946,16 +1080,97 @@ function renderDetail() {
   const panel = $("chat-context");
   const scroll = panel.scrollTop;
   root.replaceChildren(
-    h("div", { class: "run-detail-brief" },
+    summary.action?.decisionId ? null : h("div", { class: "run-detail-brief" },
       summary.description ? h("p", { text: summary.description }) : null,
       summary.change || summary.checks ? h("p", { class: "run-detail-facts", text: [summary.change, summary.checks].filter(Boolean).join(" ") }) : null,
       h("div", { class: "run-next-step" }, h("strong", { text: "Next step" }), h("p", { text: summary.next })),
     ),
-    ...(run.id ? [details(`${run.id}:technical`, "Technical details",
-      () => run.deployment ? renderDeployment(run) : renderTechnicalRun(run, result), false, "run-technical")] : []),
+    ...(run.id ? [details(`${run.id}:activity`, "Run activity", () => renderRunActivity(run)),
+      details(`${run.id}:technical`, "Technical details",
+        () => run.deployment ? renderDeployment(run) : renderTechnicalRun(run, result), false, "run-technical")] : []),
   );
   if (disclosure) root.querySelector(`details[data-disclosure="${CSS.escape(disclosure.dataset.disclosure)}"] > summary`)?.focus({ preventScroll: true });
   panel.scrollTop = scroll;
+}
+
+function renderRunActivity(run) {
+  const events = state.events.get(run.id);
+  if (!events) return h("p", { class: "field-help", text: "Loading activity…" });
+  const rows = events.filter((event) => isRunActivity(event) || ["pause_requested", "pause_cancelled", "stop_requested"].includes(event.type))
+    .slice(-20).reverse().map((event) => {
+      const label = ({ pause_requested: "Pause requested", pause_cancelled: "Pause cancelled", stop_requested: "Stop requested" })[event.type] ?? runActivityLabel(event);
+      return row(event.at ? ago(event.at) : "", label);
+    });
+  return rows.length ? h("ul", { class: "feed" }, rows) : h("p", { class: "field-help", text: "No activity recorded yet." });
+}
+
+function openRunPanel(run, panel) {
+  state.runDetailsOpen = true;
+  const key = `${run.id}:${panel === "activity" ? "activity" : "technical"}`;
+  state.open.set(key, true);
+  if (panel === "changes") state.open.set(`${run.id}:committed-files`, true);
+  renderDetail();
+  const focus = $(`run-handoff-${panel}`) ?? $("detail").querySelector(`[data-disclosure="${CSS.escape(key)}"] > summary`);
+  focus?.focus({ preventScroll: true });
+  focus?.scrollIntoView({ block: "nearest" });
+}
+
+const stageLabel = (name) => name ? name[0].toUpperCase() + name.slice(1).replaceAll("-", " ") : "";
+
+function renderRunControls(run, status, summary, result) {
+  const bar = $("run-controls");
+  const active = Boolean(run?.id && !run.deployment && state.active.has(run.id) && run.status === "running");
+  const stopping = active && state.stopping.has(run.id);
+  const pauseRequested = active && state.pauseRequested.has(run.id);
+  const pausePending = active && state.pausePending.has(run.id);
+  const decision = summary?.action?.decisionId;
+  const current = run?.stages?.filter(({ status }) => status === "running").map(({ name }) => stageLabel(name)).join(" · ");
+  const phase = current || (run?.pausedAfter ? `Paused after ${stageLabel(run.pausedAfter)}` : STATUS_LABEL[status] ?? status);
+  const activity = active && (state.lastActivity.get(run.id) ?? state.events.get(run.id)?.findLast(isRunActivity));
+  const latest = stopping ? "Stopping run…" : pauseRequested ? "Pause requested. Shipyard will stop before the next step." :
+    !decision && activity ? runActivityLabel(activity) : "";
+  const hasHandoff = Boolean(result?.handoff);
+  const canRevise = run?.status === "passed" && result?.canGiveFeedback;
+  const key = run ? JSON.stringify([run.id, run.target, run.branch, phase, latest, active, stopping, pauseRequested, pausePending, decision, hasHandoff, canRevise]) : "";
+  if (bar.dataset.snapshot === key) return;
+  bar.dataset.snapshot = key;
+  bar.hidden = !run;
+  const focusedAction = bar.contains(document.activeElement) ? document.activeElement.dataset.control : undefined;
+  const button = (id, label, onclick, options = {}) => chatButton(label, onclick, { "data-control": id, ...options });
+  bar.replaceChildren(...(run ? [
+    h("div", { class: "run-control-facts" }, h("strong", { text: run.target }),
+      run.branch ? h("span", { class: "run-control-branch", text: run.branch }) : null,
+      h("span", { class: `pill s-${status}`, text: phase })),
+    latest ? h("div", { class: "run-control-status", role: "status", text: latest }) : null,
+    run.id ? h("div", { class: "run-control-actions" },
+      decision ? button("decision", summary.action.label, () => focusDecisionCard(decision), { class: "btn btn-primary btn-sm" }) : null,
+      active ? [
+        button("stop", "Stop run", () => useRunUpdateAction(run, { command: "Stop run" }), { disabled: stopping }),
+        button("pause", pauseRequested ? "Cancel pause" : "Pause after this step",
+          () => requestRunPause(run.id, !pauseRequested), { disabled: stopping, "aria-disabled": pausePending ? "true" : undefined }),
+        button("steer", "Steer run", () => openRunControl(run.id), { disabled: stopping }),
+      ] : null,
+      button("activity", "Activity", () => openRunPanel(run, "activity")),
+      hasHandoff ? [button("changes", "Changes", () => openRunPanel(run, "changes")),
+        button("checks", "Checks", () => openRunPanel(run, "checks"))] : null,
+      canRevise ? button("revise", "Request changes", () => openFeedback(run)) : null,
+    ) : null,
+  ].filter(Boolean) : []));
+  if (focusedAction) bar.querySelector(`[data-control="${CSS.escape(focusedAction)}"]`)?.focus({ preventScroll: true });
+}
+
+async function requestRunPause(id, requested) {
+  if (state.pausePending.has(id)) return;
+  state.pausePending.add(id);
+  schedule("detail");
+  try {
+    await api(`/api/runs/${id}/control`, { method: "POST", body: { action: requested ? "pause-after-step" : "cancel-pause" } });
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    state.pausePending.delete(id);
+    schedule("detail");
+  }
 }
 
 function renderTechnicalRun(run, result) {
@@ -1043,20 +1258,40 @@ function finishedResult(runId) {
 function runSummaryChecks(run, result) {
   if (state.verificationPending.has(run.id) || result.savedEditsCheck === "checking") return "Checks are running.";
   const savedEdits = result.handoff?.uncommittedCount > 0;
-  const checkedEdits = ["passed", "failed"].includes(result.savedEditsCheck);
+  const verification = currentRunVerification(run, result);
+  const checkedEdits = Boolean(verification?.editsDigest);
   if (savedEdits && !checkedEdits) return "The saved edits still need to be checked.";
   const gates = (run.stages ?? []).flatMap((stage) => stage.attempts.at(-1)?.gates ?? []);
   const latest = new Map(gates.map((gate) => [gate.command, gate]));
-  if (checkedEdits || (run.verification?.head === result.handoff?.head && result.handoff?.uncommittedCount === 0)) {
-    for (const gate of run.verification?.checks ?? []) latest.set(gate.command, gate);
-  }
   if (run.browserCheck && !savedEdits) latest.set(run.browserCheck.command, run.browserCheck);
+  for (const gate of verification?.checks ?? []) latest.set(gate.command, gate);
   const passed = [...latest.values()].filter(gateOk).length;
   const docker = [...latest.values()].filter((gate) => gate.runner === "docker").length;
   const skipped = [...latest.values()].reduce((count, gate) => count + Number(gate.outputTail?.match(/^# skipped\s+(\d+)/m)?.[1] ?? 0), 0);
   if (!latest.size) return "No checks recorded.";
   const environment = docker === latest.size ? " Ran in Docker." : docker > 0 ? ` ${docker} ran in Docker.` : "";
   return `${passed} of ${latest.size} recorded checks passed.${environment}${skipped ? ` ${skipped} tests skipped.` : ""}`;
+}
+
+function currentRunVerification(run, result) {
+  const verification = run.verification;
+  if (!verification) return undefined;
+  if (verification.editsDigest) return ["passed", "failed"].includes(result.savedEditsCheck) ? verification : undefined;
+  const handoff = result.handoff;
+  if (handoff?.head && handoff.uncommittedCount === 0 && handoff.head === verification.head) return verification;
+}
+
+function githubChecksUrl(result) {
+  if (!result.publish?.pushed) return undefined;
+  const match = result.publish?.pullRequestUrl?.match(/^(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+)\/?$/i);
+  return match ? `${match[1]}/checks` : undefined;
+}
+
+function workflowOnly(result) {
+  const handoff = result.handoff;
+  const files = handoff?.files ?? [];
+  return handoff?.uncommittedCount === 0 && files.length > 0 && files.length === handoff.fileCount &&
+    files.every(({ path }) => path.startsWith(".github/workflows/"));
 }
 
 function deliveredBrief(run) {
@@ -1128,24 +1363,41 @@ function runSummary(run, result) {
     return { heading: "Waiting for your input", next, action: { label, decisionId: item.id } };
   }
   if (run.deployment) {
-    const { phase, review, workflowReview } = run.deployment;
+    const { phase, review, workflowReview, workflowRun } = run.deployment;
     if (phase === "approval") return {
       heading: "Deployment needs approval", next: "Review the destination and commit before deploying.",
       action: review || workflowReview ? { label: "Review deployment", decisionId: deploymentDecisionId(run.id) } : undefined,
     };
-    if (status === "interrupted") return { heading: "Deployment interrupted", next: "Check the deployment details before trying again." };
+    const reviewBranch = run.deployment.branchSource && !run.deployment.dispatchStarted ?
+      { label: "Review the current branch", reviewBranch: true } : undefined;
+    if (status === "interrupted") return { heading: "Deployment interrupted",
+      next: reviewBranch ? "Verify the current commit before starting another review." : "Check the deployment details before trying again.", action: reviewBranch };
     if (phase === "published") {
       const href = run.firebaseRelease?.url ?? run.deployment.workflowRun?.url;
       const action = /^https:\/\//i.test(href ?? "") ? { label: run.firebaseRelease ? "Open live site" : "View deployment on GitHub", href } : undefined;
-      return { heading: "Deployment complete", next: "The reviewed deployment finished successfully.", action };
+      return workflowReview ? { heading: "Deployment workflow passed", next: "GitHub confirmed the workflow result. Open it to review the rollout.", action } :
+        { heading: "Deployment complete", next: "The reviewed deployment finished successfully.", action };
     }
-    if (phase === "failed" || phase === "cancelled") return { heading: DEPLOYMENT_PHASE_LABEL[phase], next: "Open Run details for the outcome." };
+    if (phase === "publishing" && /^https:\/\/github\.com\//i.test(workflowRun?.url ?? "")) return {
+      heading: workflowRun.status === "queued" ? "Deployment queued" : "Deployment workflow running",
+      description: `${DEPLOYMENT_PROVIDERS[run.deployment.provider]} · ${workflowReview?.environment ?? "GitHub Actions"}`,
+      action: { label: "View GitHub Actions progress", href: workflowRun.url },
+    };
+    if (phase === "failed" || phase === "cancelled") return { heading: DEPLOYMENT_PHASE_LABEL[phase],
+      description: run.error?.slice(0, 320), action: reviewBranch ?? (/^https:\/\/github\.com\//i.test(workflowRun?.url ?? "")
+        ? { label: "View GitHub Actions run", href: workflowRun.url } : undefined) };
     return { heading: DEPLOYMENT_PHASE_LABEL[phase] ?? "Deployment in progress", next: "Shipyard will ask in chat if it needs your input." };
   }
-  if (status === "starting" || status === "running") return {
-    heading: status === "starting" ? "Starting the run" : "Run in progress",
-    next: "Shipyard will ask here if the crew needs your input.",
-  };
+  if (status === "starting" || status === "running") {
+    if (state.stopping.has(run.id)) return { heading: "Stopping the run", next: "Shipyard is keeping the saved worktree." };
+    const activity = state.lastActivity.get(run.id) ?? state.events.get(run.id)?.findLast(isRunActivity);
+    if (activity?.type === "docker_progress" && !state.stopping.has(run.id)) return {
+      heading: runActivityLabel(activity), description: `${stageLabel(activity.stage)} · ${activity.command}`,
+      elapsedSince: activity.startedAt,
+    };
+    return { heading: status === "starting" ? "Starting the run" : "Run in progress",
+      next: "Shipyard will ask here if the crew needs your input." };
+  }
 
   const saved = result.handoff?.uncommittedCount;
   const committed = result.handoff?.fileCount;
@@ -1154,7 +1406,7 @@ function runSummary(run, result) {
       run.cleanedUp ? "The empty worktree was removed." : undefined;
   const summary = {
     heading: status === "passed" ? run.followUp ? "Revision complete" : "Run complete" :
-      status === "stopped" ? "Run stopped" : status === "interrupted" ? "Run interrupted" : "Run needs attention",
+      status === "stopped" ? run.pausedAfter ? "Run paused" : "Run stopped" : status === "interrupted" ? "Run interrupted" : "Run needs attention",
     change,
     description: saved === 0 && committed > 0 ? deliveredBrief(run) : undefined,
     checks: run.finishedAt ? runSummaryChecks(run, result) : undefined,
@@ -1163,7 +1415,8 @@ function runSummary(run, result) {
     ...summary, next: "There’s a newer revision on this branch.", action: { label: "Open latest revision", runId: result.latestRevisionId },
   };
   if (result.loading) return { ...summary, next: "Loading the options for this run…" };
-  if (result.error) return { ...summary, next: "Open this run again to reload its result." };
+  if (result.error) return { ...summary, next: "Shipyard couldn’t load the run result.",
+    action: { label: "Retry loading result", retryResult: true } };
   const offer = (label, command, next) => ({ ...summary, next, action: { label, command } });
   if (result.budgetPause) return offer("Review budget", "Increase budget", "Review a new budget before continuing.");
   const finalReview = run.stages.at(-1);
@@ -1183,14 +1436,34 @@ function runSummary(run, result) {
     return offer("Continue run", "Continue this run", "The saved edits passed their checks. You can continue.");
   }
   if (result.canResumeProjectCheck || !run.cleanedUp && ["stopped", "interrupted"].includes(status)) {
+    if (run.stages.at(-1)?.pendingDockerCheck) return {
+      ...offer("Resume run", "Resume run", "Shipyard will recheck the saved edits and continue the run."),
+      ...(status === "error" ? { heading: "Docker needs attention", description: "Check that the Linux engine is available before resuming." } : {}),
+    };
+    if (run.dockerCleanup) return {
+      ...offer("Resume run", "Resume run", "When Docker is available, resume to remove the container and continue."),
+      heading: status === "error" ? "Docker needs attention" : summary.heading,
+      description: "Docker couldn’t remove the test container.",
+    };
     if (result.canResumeProjectCheck && run.error?.startsWith("Could not run the project check in Docker:")) {
-      return { ...offer("Resume run", "Resume run", "Resolve the Docker issue above, then resume this run."),
+      return { ...offer("Check Docker and resume", "Resume run", "Resolve the Docker issue above, then resume this run."),
         heading: "Docker needs attention", description: run.error.slice("Could not run the project check in Docker:".length).trim().slice(0, 320) };
     }
-    return offer("Resume run", "Resume run", "Continue from the saved worktree.");
+    return offer("Resume run", "Resume run", run.pausedAfter ?
+      `Paused after ${stageLabel(run.pausedAfter)}. Resume to continue to the next step.` : "Continue from the saved worktree.");
   }
   if (result.canFixRevision) return offer("Retry repair", "Retry repair", "The crew can retry the failed check.");
-  if (result.recheckStage) return offer("Check saved edits", "Check saved edits", "Run the checks again on the saved edits.");
+  if (result.recheckStage) {
+    const stage = run.stages.findLast(({ name }) => name === result.recheckStage);
+    const checks = result.savedEditsCheck === "failed" ? run.verification?.checks : stage?.attempts.at(-1)?.gates;
+    const failure = checks?.find((gate) => gate.runner === "docker" && !gateOk(gate));
+    const recovery = offer("Check saved edits", "Check saved edits", "Run the checks again on the saved edits.");
+    if (!failure) return recovery;
+    if (failure.timedOut) return { ...recovery, description: "The previous Docker check timed out." };
+    if (failure.expectFailure) return { ...recovery, description: "The previous Docker check didn’t reproduce the reported bug." };
+    return { ...recovery, description: `The previous Docker check failed (exit code ${failure.code}).`,
+      diagnostic: checkFailureHint(failure), checkDetails: true };
+  }
   if (result.canPrepareBranch) return offer("Review branch cleanup", "Review branch cleanup", "Review the branch before continuing.");
   const publishing = isDeployCommand(normalizeRunCommand(run.request ?? "")) || chat.messages.some((message) =>
     message.role === "user" && message.runId === run.id && !message.bundle && isDeployCommand(normalizeRunCommand(message.content ?? "")));
@@ -1198,6 +1471,16 @@ function runSummary(run, result) {
   if (deploymentStep) return { ...summary, ...deploymentStep };
   if (status === "passed" && committed === 0 && !saved) {
     return { ...summary, next: "Tell Shipyard what you’d like to change." };
+  }
+  if (status === "passed" && workflowOnly(result)) {
+    const href = githubChecksUrl(result);
+    if (href) return { ...summary, next: "Review the GitHub workflow results before merging.", action: { label: "Open GitHub checks", href } };
+    if (result.publish?.canDraftPullRequest && !result.publish.pullRequestUrl && !result.publish.closedPullRequestUrl) {
+      return { ...summary, next: "Open a draft pull request to run the changed workflows on GitHub.",
+        action: { label: "Review draft pull request", draftReview: "create" } };
+    }
+    if (result.publish && !result.publish.pushed) return offer("Push branch", "Push branch", "Publish this commit to GitHub before reviewing its checks.");
+    return { ...summary, next: "GitHub checks for this commit are unavailable here.", action: { label: "View local checks", panel: "checks" } };
   }
   if (status === "passed" && (result.canPreview || result.previewUrl)) {
     return offer("Preview the changes", "Open local preview",
@@ -1208,7 +1491,8 @@ function runSummary(run, result) {
   }
   if (status === "passed" && result.localApp?.starting) return { ...summary, next: "The local app is starting." };
   if (status === "passed" && saved) return { ...summary, next: "Review the saved edits before sharing this version." };
-  return { ...summary, next: status === "passed" ? "Ask what changed or describe another revision." : "Open Run details to see where the run stopped." };
+  return { ...summary, next: status === "passed" ? "Review the changed files or request a revision." : "Open Run details to see where the run stopped.",
+    action: status === "passed" && result.handoff ? { label: "View changes", panel: "changes" } : undefined };
 }
 
 function placeChatRunUpdate(region, runId) {
@@ -1233,12 +1517,16 @@ function renderChatRunUpdate(run, summary) {
   region.replaceChildren(...(summary ? [
     h("h2", { text: summary.heading, tabindex: "-1" }),
     summary.description ? h("p", { text: summary.description }) : null,
+    summary.diagnostic ? h("p", { class: "chat-run-facts", text: summary.diagnostic }) : null,
     summary.change || summary.checks ? h("p", { class: "chat-run-facts", text: [summary.change, summary.checks].filter(Boolean).join(" ") }) : null,
-    h("p", { class: "chat-run-next", text: summary.next }),
+    summary.next ? h("p", { class: "chat-run-next", text: summary.next }) : null,
+    summary.elapsedSince ? h("p", { class: "chat-run-facts", "data-check-started": summary.elapsedSince,
+      text: checkElapsed(summary.elapsedSince) }) : null,
     action?.href ? h("a", { class: "btn btn-primary btn-sm", href: action.href, target: "_blank", rel: "noopener noreferrer", text: action.label }) :
       action && !action.decisionId ? chatButton(action.label, () => useRunUpdateAction(run, action),
         { class: "btn btn-primary btn-sm" }) : null,
     summary.reviewFeedback ? chatButton("Fix review findings", () => openFeedback(run, summary.reviewFeedback)) : null,
+    summary.checkDetails ? chatButton("View check details", () => openRunPanel(run, "checks")) : null,
   ].filter(Boolean) : []));
   if (focus) region.querySelector("h2")?.focus({ preventScroll: true });
   if (summary && following && region === region.parentElement.lastElementChild) region.scrollIntoView({ block: "nearest" });
@@ -1246,6 +1534,18 @@ function renderChatRunUpdate(run, summary) {
 
 async function useRunUpdateAction(run, action) {
   if (run.id !== chat.runId) return;
+  if (action.reviewBranch) {
+    void askChat(run.deployment.branchSource.branch === "main" ? "Deploy main" : "Deploy the default branch", run.id);
+    return;
+  }
+  if (action.retryResult) {
+    if (state.results.get(run.id)?.error) {
+      loadResult(run.id);
+      schedule("detail");
+    }
+    return;
+  }
+  if (action.panel) return openRunPanel(run, action.panel);
   if (action.reviewChanges) {
     state.runDetailsOpen = true;
     state.open.set(`${run.id}:technical`, true);
@@ -1297,19 +1597,19 @@ async function useRunUpdateAction(run, action) {
   } else chat.runAction = draft;
   if (chat.runAction === draft) {
     renderRunAction();
-    $("chat-run-action").scrollIntoView({ block: "nearest" });
+    const region = $("chat-run-action");
+    region.querySelector("h3")?.focus({ preventScroll: true });
+    region.scrollIntoView({ block: "nearest" });
   }
 }
 
 function runResult(run, result, recovery) {
   const commits = run.stages.filter((stage) => stage.commit).length;
   const latest = new Map(run.stages.flatMap((stage) => stage.attempts.at(-1)?.gates ?? []).map((gate) => [gate.command, gate]));
-  if (run.verification && (["passed", "failed"].includes(result.savedEditsCheck) ||
-      run.verification.head === result.handoff?.head && result.handoff?.uncommittedCount === 0)) {
-    for (const gate of run.verification.checks) latest.set(gate.command, gate);
-  }
+  const verification = currentRunVerification(run, result);
   const browserCheck = run.browserCheck ?? latest.get("Chrome browser check (desktop and phone)");
   if (browserCheck) latest.set(browserCheck.command, browserCheck);
+  for (const gate of verification?.checks ?? []) latest.set(gate.command, gate);
   const gates = [...latest.values()];
   const passed = gates.filter(gateOk).length;
   const publication = result.publish;
@@ -1328,7 +1628,8 @@ function runResult(run, result, recovery) {
     ),
     !recovery && run.error ? h("p", { class: "run-result-error", text: run.error }) : null,
     h("p", { text: [
-      gates.length ? `${passed}/${gates.length} checks passed` : "No recorded checks",
+      result.handoff?.uncommittedCount > 0 ? runSummaryChecks(run, result) :
+        gates.length ? `${passed}/${gates.length} checks passed during the run` : "No recorded checks",
       run.cleanedUp ? "Empty worktree removed" : result.handoff?.uncommittedCount ?
         `${result.handoff.uncommittedCount} file${result.handoff.uncommittedCount === 1 ? "" : "s"} with saved edits` : `${commits} local commit${commits === 1 ? "" : "s"}`,
     ].join(" · ") }),
@@ -1383,6 +1684,13 @@ function renderRegression(run, { status, reason, evidence, patch, patchTruncated
   );
 }
 
+function checkFailureHint(failure) {
+  const lines = failure?.outputTail?.split("\n").map((line) => line.trim()).filter(Boolean) ?? [];
+  const hint = lines.find((line) => /^(?:AssertionError|(?:[\w]+)?Error:|fatal:)/i.test(line)) ??
+    lines.find((line) => /^(?:not ok\s|FAIL\b)|\b(?:failed|not found|could not)\b/i.test(line) && !line.startsWith("#"));
+  return hint?.slice(0, 280);
+}
+
 function recoveryHandoff(run, result, checking) {
   if (result.budgetPause) {
     const pause = result.budgetPause;
@@ -1401,8 +1709,7 @@ function recoveryHandoff(run, result, checking) {
   const recentFailure = result.savedEditsCheck === "failed" ? run.verification?.checks.find((gate) => !gateOk(gate)) : undefined;
   const failure = recentFailure ?? attempt?.gates.find((gate) => !gateOk(gate)) ??
     (autoRepair && stage.attempts.find((entry) => entry.attempt === autoRepair.afterAttempt)?.gates.find((gate) => !gateOk(gate)));
-  const hint = failure?.outputTail?.split("\n").map((line) => line.trim())
-    .find((line) => /^(?:AssertionError|(?:[\w]+)?Error:|fatal:)/i.test(line));
+  const hint = checkFailureHint(failure);
   const source = state.runs.get(run.followUp?.runId);
   const saved = result.handoff?.uncommittedCount;
   const olderDashboard = !state.acceptsAttachments && saved && failure && !result.recheckStage;
@@ -1411,7 +1718,7 @@ function recoveryHandoff(run, result, checking) {
       result.canPrepareBranch ? "This revision needs a Git change" : autoRepair ? "The repair couldn’t finish" : recentFailure ? "A check still needs a fix" : "The run paused after a failure" }),
     !checking && !ready && (failure || run.error) ? h("p", { class: "recovery-reason" },
       failure ? h("strong", { text: `${failure.command} ${failure.timedOut ? "timed out" : "failed"}` }) : null,
-      run.error || hint ? h("span", { text: run.error || hint.slice(0, 280) }) : null) : null,
+      run.error || hint ? h("span", { text: run.error || hint }) : null) : null,
     h("p", { role: "status", text: checking ? "Shipyard is running the checks. No action is needed right now." :
       result.loading ? "Loading your available actions…" : ready ? `You can review the edits or continue. Continuing commits them after a final check and resumes any remaining stages with ${providerLabel(run.provider)}.` :
       result.canPrepareBranch ? "Review a new branch name and combine the existing commits. Shipyard will verify the project before creating the branch." :
@@ -1441,6 +1748,11 @@ function reportSections(text) {
 
 function renderHandoff(run, result, checks) {
   const info = result.handoff;
+  const verification = currentRunVerification(run, result);
+  const verifiedEdits = Boolean(verification?.editsDigest);
+  const verifiedHead = verification && !verifiedEdits ? verification.head : undefined;
+  const stale = info?.uncommittedCount > 0 && !verifiedEdits;
+  const github = githubChecksUrl(result);
   const reports = run.stages.filter((stage) => stage.name !== "orchestrate" && stage.name !== "plan")
     .flatMap((stage) => {
       const summary = stage.attempts.findLast((attempt) => !attempt.rechecked)?.summary?.trim();
@@ -1465,7 +1777,7 @@ function renderHandoff(run, result, checks) {
   const inspections = run.stages.flatMap((stage) => stage.attempts.flatMap((attempt) => (attempt.browserInspections ?? []).map((label) => `${roleLabel(stage.role)} · ${label}`)));
   return h("div", { class: "handoff-grid" },
     h("section", { class: "handoff-panel" },
-      h("h3", { text: "What changed" }),
+      h("h3", { id: "run-handoff-changes", tabindex: "-1", text: "What changed" }),
       info?.head ? h("p", { class: "muted", text: `${info.fileCount ?? "—"} committed files · ${info.head.slice(0, 8)}` }) : null,
       info?.uncommittedFiles?.length ? details(`${run.id}:saved-edits`, `Saved worktree edits (${info.uncommittedCount})`,
         h("ul", { class: "handoff-files mono" }, info.uncommittedFiles.map((path) => h("li", { text: path })))) : null,
@@ -1481,13 +1793,20 @@ function renderHandoff(run, result, checks) {
         h("ul", { class: "handoff-files mono" }, info.files.map(({ status, path }) => h("li", { text: `${status}  ${path}` })))) : null,
     ),
     h("section", { class: "handoff-panel" },
-      h("h3", { text: "Project checks" }),
+      h("h3", { id: "run-handoff-checks", tabindex: "-1", text: "Project checks" }),
+      h("p", { class: "field-help", text: stale ? "Saved edits still need to be checked. These are earlier results." :
+        verifiedEdits ? "The saved edits were rechecked. Earlier stage results are also listed below." :
+          verifiedHead ? `Includes local verification of ${verifiedHead.slice(0, 8)}.` : "These checks were recorded locally during the run." }),
       checks.size ? h("ul", {}, [...checks.values()].map((gate) => h("li", {},
         h("span", { class: `handoff-check ${gateOk(gate) ? "is-pass" : "is-fail"}`, text: gateOk(gate) ? gate.expectFailure ? "Reproduced" : "Passed" : "Failed" }),
-        gate.command,
+        gate.command, h("span", { class: "field-help", text: checkSource(run, gate, verification) }),
         !gateOk(gate) && gate.outputTail ? details(`${run.id}:check:${gate.command}`, "Check output", h("pre", { class: "browser-check-output", text: gate.outputTail })) : null,
       ))) : h("p", { class: "muted", text: "No automated checks were recorded." }),
       inspections.length ? details(`${run.id}:browser-inspections`, "Agent browser inspections", h("ul", {}, inspections.map((label) => h("li", { text: label })))) : null,
+      github ? h("div", {}, h("p", { class: "field-help", text: info?.head ? `GitHub checks for ${info.head.slice(0, 8)}` : "GitHub checks" }),
+        h("a", { class: "btn btn-sm", href: github, target: "_blank", rel: "noopener noreferrer", text: "Open GitHub checks" })) : null,
+      result.recheckStage && stale && !state.verificationPending.has(run.id) ?
+        chatButton("Check saved edits", () => useRunUpdateAction(run, { command: "Check saved edits" })) : null,
     ),
     h("section", { class: "handoff-panel" },
       h("h3", { text: "Pending" }),
@@ -1507,6 +1826,12 @@ function renderHandoff(run, result, checks) {
       !pending.length && !agentPending.length && !referenceGaps.length ? h("p", { class: "muted", text: "No additional items." }) : null,
     ),
   );
+}
+
+function checkSource(run, gate, verification) {
+  if (verification?.checks.includes(gate)) return verification.editsDigest ? "Rechecked on the saved edits" : `Rechecked on commit ${verification.head.slice(0, 8)}`;
+  const stage = run.stages.findLast(({ attempts }) => attempts.at(-1)?.gates.includes(gate));
+  return stage ? `Recorded during ${stageLabel(stage.name)}` : "Recorded by Shipyard";
 }
 
 async function checkRunBrowser(runId) {
@@ -1844,7 +2169,11 @@ function renderInbox() {
     oldOutcomes?.remove();
   } else {
     const resultList = h("section", { class: "inbox-results", "aria-label": "Run results" },
-      h("h3", { class: "section-label", text: "Run results" }),
+      h("div", { class: "inbox-results-heading" }, h("h3", { class: "section-label", text: "Run results" }),
+        chatButton("Mark all read", (event) => {
+          event.currentTarget.disabled = true;
+          void acknowledgeResults(outcomes);
+        })),
       outcomes.map(completionCard),
     );
     if (oldOutcomes) oldOutcomes.replaceWith(resultList);
@@ -1869,13 +2198,17 @@ function completionCard(run) {
 }
 
 async function acknowledgeResult(run) {
-  try {
+  return acknowledgeResults([run]);
+}
+
+async function acknowledgeResults(runs) {
+  const outcomes = await Promise.allSettled(runs.map(async (run) => {
     const { run: saved } = await api(`/api/runs/${run.id}`, { method: "PATCH", body: { acknowledgeCompletion: run.finishedAt } });
-    state.runs.set(saved.id, saved);
-    schedule();
-  } catch (error) {
-    toast(error.message, true);
-  }
+    if (state.runs.get(saved.id)?.finishedAt === saved.finishedAt) state.runs.set(saved.id, saved);
+  }));
+  schedule();
+  const failed = outcomes.filter(({ status }) => status === "rejected").length;
+  if (failed) toast(`Couldn’t mark ${failed} ${failed === 1 ? "result" : "results"} as read.`, true);
 }
 
 function decisionKindLabel(item) {
@@ -1929,7 +2262,8 @@ function inlineDecisionCard(item) {
       await api(`/api/inbox/${item.id}`, { method: "POST", body: { ...answer, attachments } });
       state.inbox.delete(item.id);
       if (conversationId === chat.id && chat.runId === item.runId) {
-        appendChat({ role: "assistant", runId: item.runId, content: inlineDecisionReceipt(answer) });
+        const receipt = inlineDecisionReceipt(answer);
+        if (receipt) appendChat({ role: "assistant", runId: item.runId, content: receipt });
         if (restoreFocus && (el.contains(document.activeElement) || document.activeElement === document.body)) {
           $("chat-input").focus({ preventScroll: true });
         }
@@ -1961,7 +2295,7 @@ function inlineDecisionCard(item) {
 
 function inlineDecisionReceipt(answer) {
   if (answer.kind === "question") return "Answer sent to the agent.";
-  if (answer.kind === "checkpoint") return ({ continue: "Checkpoint confirmed.", feedback: "Feedback sent to the crew.", stop: "Stop requested." })[answer.action];
+  if (answer.kind === "checkpoint") return ({ feedback: "Feedback sent to the crew.", stop: "Stop requested." })[answer.action];
   if (answer.kind === "permission") return ({ allow: "Permission granted once.", "allow-run": "Permission granted for this run.", deny: "Permission denied." })[answer.decision];
   return answer.action === "approve" ? "Reference approved." : "Reference skipped.";
 }
@@ -2143,6 +2477,9 @@ function checkpointBody(item, send) {
       ? "No files changed. Add feedback to retry this step, or stop the run."
       : "This step needs another attempt. Review the details, then add feedback to retry or stop the run." }));
   }
+  if (c.canContinue && c.stage === "plan" && c.outcome === "passed") {
+    body.append(h("p", { class: "field-help", text: "Approve the plan to let implementation proceed in this repository." }));
+  }
   if (c.expectedBehavior) body.append(h("p", {}, h("strong", { text: "Expected behavior" }), ` · ${c.expectedBehavior}`));
   if (c.summary?.trim()) extra.append(accessBlocked ? section("report", `Agent report · attempt ${c.attempt}`, md(c.summary.trim(), "summary")) :
     checkpointSummary(c.summary.trim(), key));
@@ -2158,6 +2495,7 @@ function checkpointBody(item, send) {
     const failures = c.gates.filter((gate) => !gateOk(gate));
     const detail = failures[0] ?? c.gates.find((gate) => gate.expectFailure && gate.code !== 0);
     const title = failures.length ? `Checks (${failures.length} failed)` : `Checks (${c.gates.length} passed)`;
+    if (failures.length) body.append(h("p", { class: "field-help", text: `Failed check · ${gateLabel(failures[0])}` }));
     extra.append(section("checks", title,
       h("ul", { class: "gates" }, c.gates.map((gate) => h("li", { class: gateOk(gate) ? "ok" : "bad", text: gateLabel(gate) }))),
       detail ? h("pre", { class: "code", text: detail.outputTail.trim().split("\n").slice(-15).join("\n") }) : null,
@@ -2202,9 +2540,10 @@ function checkpointBody(item, send) {
     c.gates.length ? `${checksPassed}/${c.gates.length} checks passed` : "",
   ].filter(Boolean);
   if (facts.length) body.append(h("p", { class: "field-help", text: facts.join(" · ") }));
-  extra.append(h("div", { class: "actions" }, stop));
+  actions.append(stop);
   if (c.canContinue) body.append(actions);
   body.append(details(`${key}:more`, "Review details", extra, false, "chat-decision-disclosure"), feedbackPanel);
+  if (!c.canContinue) body.append(actions);
   return body;
 }
 
@@ -2960,7 +3299,12 @@ function runCommands(run, result = {}) {
   if (result.budgetPause) add("budget", "Increase budget", () => openBudgetIncrease(run, result.budgetPause));
   if (!state.resuming.has(id)) {
     if (result.canResumeProjectCheck || !result.latestRevisionId && !run.cleanedUp && ["stopped", "running"].includes(run.status)) {
-      add("resume", "Resume run", () => resumeRun(id));
+      const saved = result.handoff?.uncommittedCount;
+      const stage = run.stages.at(-1)?.name;
+      const hint = run.pausedAfter ? `Continue after ${stageLabel(run.pausedAfter)} using its saved result.` :
+        [saved > 0 ? `This worktree contains ${saved} ${saved === 1 ? "file" : "files"} with saved edits.` : "Shipyard will use the saved worktree.",
+          stage ? `The last step was ${stageLabel(stage)}.` : ""].filter(Boolean).join(" ");
+      add("resume", "Resume run", () => resumeRun(id), hint);
     }
     if (result.canFixRevision && result.savedEditsCheck !== "passed") add("repair", "Retry repair", () => resumeRun(id, "fix"));
     if (result.recheckStage && result.savedEditsCheck === "passed") add("continue", "Continue this run", () => resumeRun(id, "recheck"));
@@ -3008,6 +3352,11 @@ function normalizeRunCommand(text) {
     .replace(/[?.!]+$/, "").replace(/\s+please$/, "").replace(/\s+/g, " ");
 }
 
+function isLocalStartCommand(phrase) {
+  const spanish = phrase.normalize("NFD").replace(/\p{M}/gu, "").replace(/\s*,\s*/g, " ");
+  return /^(?:correlo|ejecutalo|levantalo|arrancalo|(?:corre|ejecuta|levanta|arranca) (?:la app|la aplicacion|el proyecto|esta version|esto)) (?:(?:en |de forma )?local|localmente)(?: para (?:ver|probar)(?:lo| (?:el resultado|los cambios|la app|la aplicacion)))?$/.test(spanish);
+}
+
 function isDeployCommand(phrase) {
   return /^(?:start deployment|(?:(?:commit|push) (?:the )?(?:(?:changes|updates|this (?:run|revision)|it),? )?(?:and (?:then )?|then ))?(?:re)?deploy(?: (?:it|this(?: run| revision)?|the (?:site|portfolio|app)))?(?: now)?)$/.test(phrase);
 }
@@ -3040,11 +3389,11 @@ function renderRunAction() {
   const launch = draft.outcome?.link ? h("a", { class: "btn btn-sm", href: draft.outcome.link,
     target: "_blank", rel: "noopener noreferrer", text: draft.outcome.linkLabel }) : null;
   region.replaceChildren(
-    h("h3", { text: draft.label }),
+    h("h3", { text: draft.label, tabindex: "-1" }),
     ...[draft.outcome?.text ?? draft.hint].filter(Boolean).map((message) =>
       h("p", { text: message, role: draft.outcome?.error ? "alert" : "status" })),
     h("div", { class: "actions" },
-      launch ?? chatButton(draft.busy ? "Working…" : draft.label, () => confirmRunAction(draft),
+      launch ?? chatButton(draft.busy ? "Working…" : draft.id === "stop" ? "Confirm stop" : draft.label, () => confirmRunAction(draft),
         { class: "btn btn-primary btn-sm", disabled: draft.busy }),
       chatButton("Dismiss", () => { chat.runAction = null; renderRunAction(); }, { disabled: draft.busy })),
   );
@@ -3083,9 +3432,10 @@ function submitRunCommand(text) {
   if (!run || !text || chat.files.length) return false;
   const brief = /^(?:request code changes|revise this run|start a revision)\s*:\s*(\S[\s\S]*)$/i.exec(text)?.[1];
   const phrase = normalizeRunCommand(text);
+  const startLocally = isLocalStartCommand(phrase) || /^(?:run it locally|run the app locally)$/.test(phrase);
   const result = run.finishedAt && !run.deployment && completionLabel(run) ? finishedResult(run.id) : undefined;
   const choices = runCommands(run, result);
-  const id = brief ? "revise" : isDeployCommand(phrase) ? "deploy" : runCommandAliases.get(phrase) ??
+  const id = brief ? "revise" : isDeployCommand(phrase) ? "deploy" : startLocally ? "local-app" : runCommandAliases.get(phrase) ??
     choices.find(({ label }) => normalizeRunCommand(label) === phrase)?.id;
   if (!id) return false;
   if (id === "deployment-status") {
@@ -3101,8 +3451,9 @@ function submitRunCommand(text) {
       content: examples ? `Try one of these in chat: ${examples}. Open Commands to see the rest.` : "Ask about this run in chat." });
     return true;
   }
-  const action = choices.find((entry) => entry.id === id) ??
-    (id === "local-app" ? choices.find((entry) => entry.id === "open-local-app") : undefined);
+  const action = startLocally ?
+    choices.find(({ id }) => id === "open-local-app") ?? choices.find(({ id }) => id === "preview") ?? choices.find(({ id }) => id === "local-app") :
+    choices.find((entry) => entry.id === id) ?? (id === "local-app" ? choices.find((entry) => entry.id === "open-local-app") : undefined);
   if (!action && result?.loading) {
     const chatId = chat.id;
     const loading = "Loading the run’s available actions…";
@@ -3136,7 +3487,7 @@ function submitRunCommand(text) {
     $("chat-status").textContent = "";
     appendChat({ role: "user", content: text, runId: run.id });
     const summary = runSummary(run, result);
-    appendChat({ role: "assistant", runId: run.id, content: `${summary.heading}. ${summary.next}` });
+    appendChat({ role: "assistant", runId: run.id, content: [`${summary.heading}.`, summary.next ?? summary.description].filter(Boolean).join(" ") });
     return true;
   }
   if (chat.runAction?.busy) {
@@ -3153,9 +3504,11 @@ function submitRunCommand(text) {
   } else if (id === "revise") {
     void openFeedback(run, brief);
   } else {
-    chat.runAction = { runId: run.id, id: action.id, label: action.label, hint: action.hint };
+    const draft = { runId: run.id, id: action.id, label: action.label, hint: action.hint };
+    chat.runAction = draft;
     renderRunAction();
     $("chat-run-action").scrollIntoView({ block: "nearest" });
+    if (startLocally) void confirmRunAction(draft);
   }
   return true;
 }
@@ -3223,6 +3576,25 @@ async function archiveRun(id, archived) {
   }
 }
 
+async function updateRunArchive(ids, archived) {
+  if (state.runBulkBusy || !ids.length) return;
+  state.runBulkBusy = true;
+  state.runBulkStatus = archived ? "Archiving runs…" : "Restoring runs…";
+  renderRuns();
+  try {
+    const { updated, skipped } = await api("/api/runs", { method: "PATCH", body: { ids, archived } });
+    for (const id of updated) state.runSelection?.delete(id);
+    if (updated.includes(state.selected)) void select(null);
+    const result = `${archived ? "Archived" : "Restored"} ${updated.length} ${updated.length === 1 ? "run" : "runs"}.`;
+    state.runBulkStatus = skipped.length ? `${result} ${skipped.length} skipped. ${skipped[0].reason}.` : result;
+  } catch (error) {
+    state.runBulkStatus = error.message;
+  } finally {
+    state.runBulkBusy = false;
+    schedule();
+  }
+}
+
 function openRunControl(id, provider, bundles) {
   const dialog = $("run-control-dialog");
   const form = $("run-control-form");
@@ -3251,8 +3623,15 @@ function wireRunControls() {
   const runStatuses = ["starting", "running", "waiting", "passed", "failed", "error", "stopped", "interrupted"];
   statusFilter.append(...runStatuses.map((value) => h("option", { value, text: STATUS_LABEL[value] })));
   statusFilter.addEventListener("change", () => schedule("runs"));
+  $("manage-runs").addEventListener("click", () => {
+    state.runSelection = state.runSelection ? null : new Set();
+    state.runBulkStatus = "";
+    renderRuns();
+  });
   $("archive-toggle").addEventListener("click", () => {
     state.showArchived = !state.showArchived;
+    state.runSelection?.clear();
+    state.runBulkStatus = "";
     schedule("runs");
   });
   const dialog = $("run-control-dialog");
@@ -4017,6 +4396,32 @@ function runAnswerControls(runId, answer, question, ask, messageId) {
   return primary.length ? [h("div", { class: "actions" }, primary), secondary] : secondary;
 }
 
+function branchDeploymentControls({ source, providers, spanish }) {
+  return h("div", { class: "actions" }, providers.filter((provider) => provider !== "firebase" && Object.hasOwn(DEPLOYMENT_PROVIDERS, provider)).map((provider) =>
+    chatButton(`${spanish ? "Revisar despliegue a" : "Review deployment to"} ${DEPLOYMENT_PROVIDERS[provider]}`,
+      () => startBranchDeployment(source, provider), { class: "btn btn-primary btn-sm" })));
+}
+
+async function startBranchDeployment(source, provider) {
+  const key = `${source.target}/${source.branch}/${provider}`;
+  if (deploymentPending.has(key)) return;
+  const originChat = chat.id;
+  deploymentPending.add(key);
+  try {
+    const { run } = await api("/api/deployments/branch", { method: "POST", body: { source, provider } });
+    state.runs.set(run.id, run);
+    if (chat.id !== originChat) return toast("Deployment review is available in Runs.");
+    setRunContext(run.id);
+    appendChat({ role: "assistant", runId: run.id, runTitle: run.request, content: "Deployment review started." });
+    renderChatControls();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    deploymentPending.delete(key);
+    schedule("runs", "detail", "meta", "inbox");
+  }
+}
+
 async function updateDeploymentRun(runId, action, provider, review) {
   if (deploymentPending.has(runId)) return;
   const originChat = chat.id;
@@ -4146,11 +4551,16 @@ function unauthorized(sessionChanged = false) {
 
 function tick() {
   for (const el of document.querySelectorAll("[data-time]")) el.textContent = ago(el.dataset.time);
+  for (const el of document.querySelectorAll("[data-check-started]")) el.textContent = checkElapsed(el.dataset.checkStarted);
   const run = state.selected && state.runs.get(state.selected);
   if (run && state.active.has(run.id)) {
     const el = $("elapsed");
     if (el) el.textContent = workingTime(run);
   }
+}
+
+function checkElapsed(started) {
+  return `${secs(Math.max(0, Date.now() - Date.parse(started)))} elapsed`;
 }
 
 async function refreshRegressionHead() {
@@ -4230,19 +4640,103 @@ function rememberChatTab() {
 function renderChatHistory() {
   const list = $("chat-history-list");
   const selected = chat.id;
-  list.replaceChildren(...chat.history.map((entry) => h("li", {},
+  const entries = chatSearch.query ? chatSearch.results : chat.history;
+  list.replaceChildren(...entries.map((entry) => h("li", {},
     chatButton(entry.title, () => void openSavedChat(entry.id), { class: `chat-history-item${selected === entry.id ? " selected" : ""}`,
       title: entry.title, "aria-current": selected === entry.id ? "true" : undefined }))));
   const status = $("chat-history-status");
-  status.textContent = chat.historyError || (!chat.historyReady ? "Loading chats…" : chat.history.length ? "" : "No saved chats yet.");
+  status.textContent = chatSearch.query ? chatSearch.error || (chatSearch.pending ? "Searching saved chats…" : !entries.length ?
+    "No chats match your search." : entries.length === 100 ? "Showing up to 100 results. Refine your search to see more." : "") :
+    chat.historyError || (!chat.historyReady ? "Loading chats…" : entries.length ? "" : "No saved chats yet.");
   status.hidden = !status.textContent;
+}
+
+function searchSavedChats({ keepResults = false } = {}) {
+  clearTimeout(chatSearch.timer);
+  chatSearch.request?.abort();
+  const query = $("chat-history-search").value.trim();
+  Object.assign(chatSearch, { query, results: keepResults ? chatSearch.results : [], pending: Boolean(query), error: "", request: null });
+  if (query) chatSearch.timer = setTimeout(async () => {
+    const request = new AbortController();
+    chatSearch.request = request;
+    try {
+      const { chats } = await api(`/api/chat/history?q=${encodeURIComponent(query)}`, { signal: request.signal });
+      if (chatSearch.request === request) chatSearch.results = chats;
+    } catch (error) {
+      if (!request.signal.aborted) chatSearch.error = error.message;
+    } finally {
+      if (chatSearch.request === request) {
+        chatSearch.pending = false;
+        renderChatHistory();
+      }
+    }
+  }, 180);
+  renderChatHistory();
+}
+
+function wireHistoryControls() {
+  const toggle = $("chat-history-search-toggle");
+  const search = $("chat-history-search");
+  const row = $("chat-history-search-row");
+  toggle.addEventListener("click", () => {
+    row.hidden = !row.hidden;
+    toggle.setAttribute("aria-expanded", String(!row.hidden));
+    if (row.hidden) { search.value = ""; searchSavedChats(); }
+    else search.focus();
+  });
+  search.addEventListener("input", searchSavedChats);
+  search.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      toggle.click();
+      toggle.focus();
+    }
+  });
+
+  const dialog = $("history-storage-dialog");
+  const status = $("history-storage-status");
+  const backup = $("history-backup-create");
+  const backupStatus = $("history-backup-status");
+  const copyPath = $("history-backup-copy");
+  let busy = false;
+  $("history-storage-open").addEventListener("click", async () => {
+    status.textContent = "Loading history storage…";
+    backup.disabled = true;
+    dialog.showModal();
+    try {
+      const { path, runs, chats, events, imported } = await api("/api/history/storage");
+      const skipped = imported ? imported.skipped.runs + imported.skipped.events + imported.skipped.chats : 0;
+      status.replaceChildren(
+        h("strong", { text: `SQLite · ${runs} ${runs === 1 ? "run" : "runs"} · ${chats} ${chats === 1 ? "chat" : "chats"} · ${events} ${events === 1 ? "event" : "events"}` }),
+        h("p", { class: "field-help mono", text: path }),
+        skipped ? h("p", { text: `Could not import ${skipped} older entries. Their original files are available.` }) : null,
+      );
+      backup.disabled = busy;
+    } catch (error) { status.textContent = error.message; }
+  });
+  $("history-storage-close").addEventListener("click", () => dialog.close());
+  backup.addEventListener("click", async () => {
+    if (busy) return;
+    busy = true;
+    backup.disabled = true;
+    copyPath.hidden = true;
+    backupStatus.textContent = "Creating SQLite backup…";
+    try {
+      const { path } = await api("/api/history/backup", { method: "POST" });
+      backupStatus.replaceChildren(h("strong", { text: "Backup saved on this computer" }), h("p", { class: "mono", text: path }));
+      copyPath.hidden = false;
+      copyPath.onclick = () => copy(path, "Backup path");
+    } catch (error) { backupStatus.textContent = error.message; }
+    finally { busy = false; backup.disabled = false; }
+  });
 }
 
 function rememberSavedChat(saved) {
   if (chat.history.some((entry) => entry.id === saved.id && entry.updatedAt > saved.updatedAt)) return;
   chat.history = [saved, ...chat.history.filter((entry) => entry.id !== saved.id)].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   chat.historyReady = true;
-  renderChatHistory();
+  if (chatSearch.query) searchSavedChats({ keepResults: true });
+  else renderChatHistory();
 }
 
 function saveChat({ context = true } = {}) {
@@ -4418,7 +4912,9 @@ function renderChatControls() {
     { ...stage, status: run.finishedAt ? "skipped" : conditionalChatStages.has(stage.name) ? "conditional" : "queued" }) : actual;
   const status = run?.id ? runStatus(run) : "starting";
   const result = run?.finishedAt && !run.deployment && completionLabel(run) ? finishedResult(run.id) : null;
-  renderChatRunUpdate(run, run ? runSummary(run, result) : null);
+  const summary = run ? runSummary(run, result) : null;
+  renderRunControls(run, status, summary, result);
+  renderChatRunUpdate(run, summary?.action?.decisionId ? null : summary);
   const expanded = state.runDetailsOpen;
   const contextKey = JSON.stringify([runId, title, request, run?.target, status, stages, expanded]);
   if (chat.contextKey !== contextKey) {
@@ -4427,7 +4923,7 @@ function renderChatControls() {
     context.classList.toggle("show-details", expanded);
     $("run-overview").replaceChildren(...(run ? [
       h("div", { class: "chat-context-meta" }, h("span", { class: "chat-context-repo", text: run.target }),
-        h("span", { class: `pill s-${status}`, text: status === "passed" ? "Complete" : STATUS_LABEL[status] ?? status })),
+        h("span", { class: `pill s-${status}`, text: status === "passed" ? "Complete" : run.pausedAfter ? "Paused" : STATUS_LABEL[status] ?? status })),
       h("h2", { class: "chat-context-title", text: title || "Run progress", title: request }),
       expanded || run.finishedAt ? null : chatTimeline(stages),
       h("div", { class: "chat-context-actions" },
@@ -4569,7 +5065,8 @@ function renderChatMessage(message, launched) {
       web ? h("p", { class: "chat-sources", text: webLabel }) : null,
     cards && launched ? details(`chat:${id}:options`, cards.childElementCount === 1 ? "Run proposal" : "Run proposals", cards, false, "chat-past-options") : cards,
     repoActions?.length ? chatRepoActions(repoActions) : null,
-    answer && runId ? runAnswerControls(runId, answer, question, (text) => askChat(text, runId), id) : null,
+    answer?.branchDeployment ? branchDeploymentControls(answer.branchDeployment) :
+      answer && runId ? runAnswerControls(runId, answer, question, (text) => askChat(text, runId), id) : null,
     role === "assistant" && runId && (steer || revision && !launched) ? h("div", { class: "actions" },
       steer ? chatButton("Review instruction", () => {
         if (!state.active.has(runId)) return toast("This run is no longer active", true);
@@ -4821,6 +5318,17 @@ function wireChat() {
 
 async function main() {
   $("new-run").addEventListener("click", openNewRun);
+  $("docker-start").addEventListener("click", startDockerFromDashboard);
+  $("docker-recheck").addEventListener("click", async () => {
+    dockerSetup.error = "";
+    const status = await refreshDockerReadiness();
+    if (!status) dockerSetup.error = "Could not check Docker. Try again.";
+    else if (status.state === "ready") toast("Docker is ready for project checks.");
+    renderDockerReadiness();
+  });
+  window.addEventListener("focus", () => {
+    if (state.config && !dockerSetup.starting) void refreshDockerReadiness();
+  });
   $("inbox-toggle").addEventListener("click", () => ($("inbox").classList.contains("open") ? closeInboxDrawer() : openInboxDrawer()));
   $("inbox-close").addEventListener("click", closeInboxDrawer);
   $("notifications-enable").addEventListener("click", async () => {
@@ -4842,6 +5350,7 @@ async function main() {
   wireChat();
   wireAddRepo();
   wireRunControls();
+  wireHistoryControls();
   wireBudgetIncrease();
   wireBranchPreparation();
   wireGitRemote();

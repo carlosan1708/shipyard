@@ -9,10 +9,12 @@ import type { AuthMode } from "./auth.ts";
 /** The shipyard repository root (works from `npm run` and from bin/shipyard.mjs). */
 export const SHIPYARD_ROOT = process.env.SHIPYARD_ROOT ?? resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-export const WORKFLOW_DEPLOYMENT_PROVIDERS = ["aws", "azure"] as const;
+export const WORKFLOW_DEPLOYMENT_PROVIDERS = ["aws", "azure", "cloud-run"] as const;
 export type WorkflowDeploymentProvider = (typeof WORKFLOW_DEPLOYMENT_PROVIDERS)[number];
 export type DeploymentProvider = "firebase" | WorkflowDeploymentProvider;
-export const DEPLOYMENT_LABELS = { firebase: "Firebase Hosting", aws: "AWS", azure: "Azure" } as const;
+export const DEPLOYMENT_LABELS = { firebase: "Firebase Hosting", aws: "AWS", azure: "Azure", "cloud-run": "Cloud Run" } as const;
+export const isWorkflowDeploymentProvider = (provider: unknown): provider is WorkflowDeploymentProvider =>
+  WORKFLOW_DEPLOYMENT_PROVIDERS.some((entry) => entry === provider);
 export interface DeploymentWorkflow {
   workflow: string;
   environment: string;
@@ -61,7 +63,7 @@ function deploymentWorkflows(value: unknown, target: string): Target["deployment
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${field} must map cloud providers to workflows`);
   const deployments: NonNullable<Target["deployments"]> = {};
   for (const [provider, settings] of Object.entries(value)) {
-    if (provider !== "aws" && provider !== "azure") throw new Error(`${field}.${provider} is unsupported`);
+    if (!isWorkflowDeploymentProvider(provider)) throw new Error(`${field}.${provider} is unsupported`);
     const { workflow, environment } = settings ?? {};
     if (typeof workflow !== "string" || !/^[a-z0-9][a-z0-9._-]*\.ya?ml$/i.test(workflow)) {
       throw new Error(`${field}.${provider}.workflow must be a filename in .github/workflows`);

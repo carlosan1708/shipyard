@@ -1,4 +1,5 @@
 import { mkdir } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { expect, test as base, type Page } from "@playwright/test";
 import { parseConfig } from "../src/config.ts";
 import { loadRoles } from "../src/roles.ts";
@@ -85,6 +86,156 @@ function actionRequests(page: Page): string[] {
   return submissions;
 }
 
+test("saved chat search finds message text and storage can create a local database backup", async ({ scenario, page }) => {
+  const run = scenario.record("storage-run", "passed");
+  scenario.save(run);
+  await scenario.open(run.id);
+  const chats = page.getByRole("region", { name: "Chats" });
+  const save = async (...messages: string[]) => {
+    const url = new URL(`/api/chat/history/${randomUUID()}`, page.url());
+    const result = await page.request.patch(url.href, { data: {
+      messages: messages.map((content) => ({ id: randomUUID(), role: "user", content })),
+    } });
+    expect(result.ok()).toBe(true);
+  };
+  await save("Dashboard redesign", "Ágil means keeping the pagination independent for every column.");
+  await save("Deployment notes", "Approve the revision.");
+  await chats.getByRole("button", { name: "Search", exact: true }).click();
+  await chats.getByRole("searchbox", { name: "Search saved chats" }).fill("pagination independent");
+  await expect(chats.getByRole("button", { name: "Dashboard redesign" })).toBeVisible();
+  await expect(chats.getByRole("button", { name: "Deployment notes" })).toHaveCount(0);
+  await chats.getByRole("searchbox", { name: "Search saved chats" }).fill("ágil");
+  await expect(chats.getByRole("button", { name: "Dashboard redesign" })).toBeVisible();
+  await chats.getByRole("searchbox", { name: "Search saved chats" }).press("Escape");
+  await expect(chats.getByRole("button", { name: "Deployment notes" })).toBeVisible();
+
+  await chats.getByRole("button", { name: "Storage", exact: true }).click();
+  const storage = page.getByRole("dialog", { name: "History storage" });
+  await expect(storage.getByText(/SQLite · 1 run · /)).toBeVisible();
+  await storage.getByRole("button", { name: "Back up database" }).click();
+  await expect(storage.getByText("Backup saved on this computer")).toBeVisible();
+  await expect(storage.getByText(/\.history-backups.*\.sqlite3/)).toBeVisible();
+});
+
+test("the run list archives a selection or all finished runs and can restore a selection", async ({ scenario, page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const running = scenario.record("still-running", "running");
+  for (const run of [running, scenario.record("first-finished", "passed"), scenario.record("second-finished", "stopped")]) {
+    scenario.save(run);
+  }
+  scenario.snapshot([running.id]);
+  await scenario.open(running.id);
+  const runs = page.getByRole("complementary", { name: "Runs" });
+  const history = runs.getByRole("list", { name: "Run history" });
+  const row = (name: string) => history.getByRole("button", { name: new RegExp(`Revise the design for ${name}`) });
+  await runs.getByRole("button", { name: "Manage runs" }).click();
+  await expect(runs.getByRole("checkbox", { name: /still-running/ })).toHaveCount(0);
+  await runs.getByRole("searchbox", { name: "Search runs" }).fill("first-finished");
+  await runs.getByRole("checkbox", { name: "Select shown" }).check();
+  await runs.getByRole("button", { name: "Archive selected (1)" }).click();
+  await expect(row("first-finished")).toHaveCount(0);
+  await runs.getByRole("searchbox", { name: "Search runs" }).fill("");
+  await expect(row("second-finished")).toBeVisible();
+  await expect(row("still-running")).toBeVisible();
+
+  await runs.getByRole("searchbox", { name: "Search runs" }).fill("still-running");
+  await runs.getByRole("button", { name: "Archive all finished (1)" }).click();
+  await runs.getByRole("searchbox", { name: "Search runs" }).fill("");
+  await expect(row("second-finished")).toHaveCount(0);
+  await expect(row("still-running")).toBeVisible();
+
+  await runs.getByRole("button", { name: "Archived", exact: true }).click();
+  await expect(row("first-finished")).toBeVisible();
+  await expect(row("second-finished")).toBeVisible();
+  await runs.getByRole("checkbox", { name: /first-finished/ }).check();
+  await runs.getByRole("button", { name: "Restore selected (1)" }).click();
+  await expect(row("first-finished")).toHaveCount(0);
+  await expect(row("second-finished")).toBeVisible();
+  await runs.getByRole("button", { name: "Back to runs", exact: true }).click();
+  await expect(row("first-finished")).toBeVisible();
+  await expect(row("still-running")).toBeVisible();
+});
+
+test("run controls stay available above the conversation and can request a pause", async ({ scenario, page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const running = scenario.record("controlled-run", "running");
+  running.stages = [{ name: "implement", role: "backend", status: "running", attempts: [] }];
+  scenario.save(running);
+  scenario.snapshot([running.id]);
+  const actions: string[] = [];
+  await page.route("**/api/runs/controlled-run/control", async (route) => {
+    const action = route.request().postDataJSON().action;
+    actions.push(action);
+    scenario.emit({ type: "pause-request", runId: running.id, requested: action === "pause-after-step" });
+    await route.fulfill({ json: { ok: true } });
+  });
+  await scenario.open(running.id);
+  const controls = page.getByRole("region", { name: "Run controls" });
+  await expect(controls.getByText("shipyard/controlled-run")).toBeVisible();
+  await expect(controls.getByText("Implement", { exact: true })).toBeVisible();
+  await expect(controls.getByRole("button", { name: "Stop run" })).toBeVisible();
+  await expect(controls.getByRole("button", { name: "Steer run" })).toBeVisible();
+  await expect(controls.getByRole("button", { name: "Activity" })).toBeVisible();
+  await controls.getByRole("button", { name: "Pause after this step" }).click();
+  await expect(controls.getByRole("button", { name: "Cancel pause" })).toBeVisible();
+  await expect(controls.getByText("Pause requested", { exact: false })).toBeVisible();
+  await controls.getByRole("button", { name: "Cancel pause" }).click();
+  await expect(controls.getByRole("button", { name: "Pause after this step" })).toBeVisible();
+  await controls.getByRole("button", { name: "Activity" }).click();
+  await expect(page.getByText("Run activity", { exact: true })).toBeFocused();
+  await controls.getByRole("button", { name: "Stop run" }).click();
+  const runAction = page.getByRole("region", { name: "Run action" });
+  await expect(runAction.getByRole("button", { name: "Confirm stop" })).toBeVisible();
+  await runAction.getByRole("button", { name: "Dismiss" }).click();
+  const composer = page.getByRole("textbox", { name: "Message" });
+  await composer.fill("Stop this run");
+  await composer.press("Enter");
+  await expect(runAction.getByRole("button", { name: "Confirm stop" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  expect(actions).toEqual(["pause-after-step", "cancel-pause"]);
+});
+
+test("workflow changes lead to GitHub checks and keep local results in their own view", async ({ scenario, page }) => {
+  const run = scenario.record("workflow-run", "passed");
+  scenario.save(run);
+  await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({ json: {
+    canPreview: true,
+    publish: { pushed: true, pullRequestUrl: "https://github.com/example/sample/pull/3" },
+    handoff: { head, fileCount: 1, uncommittedCount: 0, files: [{ path: ".github/workflows/ci.yml", status: "M" }] },
+  } }));
+  await scenario.open(run.id);
+  const { update, inbox } = openRunControls(page);
+  const controls = page.getByRole("region", { name: "Run controls" });
+  await expect(update.getByRole("link", { name: "Open GitHub checks" })).toHaveAttribute("href", "https://github.com/example/sample/pull/3/checks");
+  await expect(inbox.locator("#inbox-toggle-count")).toBeHidden();
+  await controls.getByRole("button", { name: "Changes", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "What changed" })).toBeFocused();
+  await expect(page.getByText("M .github/workflows/ci.yml", { exact: true })).toBeVisible();
+  await controls.getByRole("button", { name: "Checks", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Project checks" })).toBeFocused();
+  await expect(page.getByText("These checks were recorded locally during the run.")).toBeVisible();
+  await inbox.click();
+  await page.getByRole("button", { name: "Mark all read" }).click();
+  await expect(page.getByRole("region", { name: "Run results" })).toBeHidden();
+});
+
+test("previous checks are not shown as verification of the current workflow commit", async ({ scenario, page }) => {
+  const run = scenario.record("unpushed-workflow", "passed");
+  run.verification = { head, checks: [{ ...gate, code: 0 }], editsDigest: "previous-edits" };
+  scenario.save(run);
+  await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({ json: {
+    publish: { pushed: false, pullRequestUrl: "https://github.com/example/sample/pull/3" },
+    handoff: { head, fileCount: 1, uncommittedCount: 0, files: [{ path: ".github/workflows/ci.yml", status: "M" }] },
+  } }));
+  await scenario.open(run.id);
+  const { update } = openRunControls(page);
+  await expect(update.getByRole("button", { name: "Push branch" })).toBeVisible();
+  await expect(update).toContainText("No checks recorded.");
+  await page.getByRole("region", { name: "Run controls" }).getByRole("button", { name: "Checks", exact: true }).click();
+  await expect(page.getByText("No automated checks were recorded.")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Open GitHub checks" })).toHaveCount(0);
+});
+
 test("a quiet mobile run explains waiting, without turning an unread result into an approval", async ({ scenario, page }) => {
   test.skip(process.env.SHIPYARD_RECORD_DEMO === "1", "The recording follows the feature workflow.");
   await page.setViewportSize({ width: 390, height: 844 });
@@ -114,7 +265,9 @@ test("a quiet mobile run explains waiting, without turning an unread result into
   };
   scenario.snapshot([running.id], [item]);
   scenario.emit({ type: "inbox", item });
-  await expect(update.getByRole("heading", { name: "Waiting for your input", exact: true })).toBeVisible();
+  const decision = page.getByRole("region", { name: "Run controls" }).getByRole("button", { name: "Answer question" });
+  await expect(update).toBeHidden();
+  await decision.click();
   await expect(page.getByRole("log", { name: "Conversation" }).getByRole("region", { name: "Run decisions" }))
     .toContainText("Which accent color should the design use?");
   await expect(inbox).toHaveAttribute("title", /^1 waiting for your input.*1 completed run updates?$/);
@@ -196,6 +349,38 @@ test("a stopped run shows resume as the next step without starting it", async ({
   expect(submissions).toEqual([`/api/runs/${stopped.id}/resume`]);
 });
 
+test("a timed-out Docker check explains the failure and still offers to check saved edits", async ({ scenario, page }) => {
+  const failed = scenario.record("docker-timeout", "failed");
+  failed.stages = [{ name: "implement", role: "backend", status: "failed", attempts: [{
+    attempt: 1, agentOk: true, costUsd: 0, turns: 1, durationMs: 1200, summary: "Saved the changes.",
+    gates: [{ ...gate, runner: "docker", code: 124, timedOut: true }], passed: false,
+  }] }];
+  scenario.save(failed);
+  await page.route(`**/api/runs/${failed.id}/result`, (route) => route.fulfill({
+    json: { handoff: { uncommittedCount: 1 }, recheckStage: "implement", savedEditsCheck: "unchecked" },
+  }));
+  await scenario.open(failed.id);
+  const { update } = openRunControls(page);
+  await expect(update).toContainText("The previous Docker check timed out.");
+  await expect(update.getByRole("button", { name: "Check saved edits", exact: true })).toBeEnabled();
+  await expect(update).not.toContainText("internalSnippet");
+});
+
+test("a saved pause is visible in the run list and can be resumed", async ({ scenario, page }) => {
+  const run = scenario.record("paused-run", "stopped");
+  run.pausedAfter = "implement";
+  scenario.save(run);
+  await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({ json: { handoff: { uncommittedCount: 0 } } }));
+  await scenario.open(run.id);
+  const { update, side } = openRunControls(page);
+  await expect(page.getByRole("complementary", { name: "Runs" }).getByTitle("Paused", { exact: true })).toBeVisible();
+  await expect(side.getByText("Paused", { exact: true })).toBeVisible();
+  await expect(update.getByRole("heading", { name: "Run paused" })).toBeVisible();
+  await expect(update).toContainText("Paused after Implement");
+  await update.getByRole("button", { name: "Resume run" }).click();
+  await expect(page.getByRole("region", { name: "Run action" })).toContainText("Continue after Implement using its saved result.");
+});
+
 test("an unresolved code review shows its finding and offers a correction", async ({ scenario, page }) => {
   const run = scenario.record("missing-application-index", "failed");
   const issue = "The Applied page query requires a composite Firestore index.";
@@ -223,6 +408,48 @@ test("an unresolved code review shows its finding and offers a correction", asyn
   await update.getByRole("button", { name: "Fix review findings", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Review revision", exact: true })).toBeVisible();
   await expect(page.locator("#chat-revision")).toContainText(issue);
+});
+
+test("a failed result load offers a retry without leaving the run or submitting the draft", async ({ scenario, page }) => {
+  const run = scenario.record("retry-result", "passed");
+  scenario.save(run);
+  let available = false;
+  await page.route(`**/api/runs/${run.id}/result`, (route) => available
+    ? route.fulfill({ json: { handoff: { files: [{ status: "M", path: "app.js" }], fileCount: 1, uncommittedCount: 0 }, canGiveFeedback: true } })
+    : route.fulfill({ status: 503, json: { error: "Result temporarily unavailable" } }));
+  const submissions = actionRequests(page);
+  await scenario.open(run.id);
+  const { update, composer } = openRunControls(page);
+  await composer.fill("Keep this draft");
+  const retry = update.getByRole("button", { name: "Retry loading result", exact: true });
+  await expect(retry).toBeVisible();
+
+  available = true;
+  await retry.click();
+  await expect(update.getByRole("button", { name: "View changes", exact: true })).toBeVisible();
+  await expect(composer).toHaveValue("Keep this draft");
+  expect(submissions).toEqual([]);
+});
+
+test("an explicit request to run locally starts the selected preview and offers its link", async ({ scenario, page }) => {
+  const run = scenario.record("local-preview-command", "passed");
+  scenario.save(run);
+  await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({ json: {
+    canPreview: true, canRunLocally: true, handoff: { fileCount: 1, uncommittedCount: 0 },
+  } }));
+  const previewUrl = "http://127.0.0.1:51234/";
+  await page.route(`**/api/runs/${run.id}/preview`, (route) => route.fulfill({ json: { url: previewUrl } }));
+  const submissions = actionRequests(page);
+  await scenario.open(run.id);
+  const { update, composer } = openRunControls(page);
+  await expect(update.getByRole("button", { name: "Preview the changes" })).toBeVisible();
+  const prompt = "córrelo local";
+  await composer.fill(prompt);
+  await composer.press("Enter");
+  const action = page.getByRole("region", { name: "Run action" });
+  await expect(action.getByRole("link", { name: "Open local preview" })).toHaveAttribute("href", previewUrl);
+  await expect(page.getByRole("log", { name: "Conversation" }).getByText(prompt, { exact: true })).toBeVisible();
+  expect(submissions).toEqual([`/api/runs/${run.id}/preview`]);
 });
 
 test("an unchanged run explains no-op completion without urging the user to preview", async ({ scenario, page }) => {

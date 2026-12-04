@@ -24,7 +24,7 @@ The scripted crew adds `GET /health` to the bundled demo shop. Watch it ask abou
 
 ## Quick start
 
-Requires Node.js 22+ and Git. To open the local dashboard with the sample shop and scripted crew, run the following from the checkout.
+Requires Git and Node.js 22.13+ on the 22.x line, or Node.js 23.4+. To open the local dashboard with the sample shop and scripted crew, run the following from the checkout.
 
 ```sh
 npm ci

@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { addTokenUsage, type AgentAnswer, type AgentAsk, type AgentResult, type AgentRunner, type TokenUsage } from "./agent.ts";
@@ -7,7 +7,7 @@ import { BROWSER_CHECK, checkBrowser } from "./browser-check.ts";
 import { BROWSER_TOOL_NOTE } from "./browser-tool.ts";
 import { recordBugExpectation, verifyBugFix } from "./bug-verification.ts";
 import { providerOptions, type Provider, type RunEffort, type ShipyardConfig, type Target } from "./config.ts";
-import { requireDockerChecks } from "./docker-check.ts";
+import { DockerCleanupError, removeCheckContainer, requireDockerChecks, type DockerCheckObserver } from "./docker-check.ts";
 import { git, isProjectCheckSandboxError, sh, tail, type ExecResult } from "./exec.ts";
 import { inLane, type Lane } from "./guards.ts";
 import {
@@ -326,7 +326,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
     if (continueBranch && (await changedFiles(worktree)).length) throw new Error("There are saved edits in this branch’s worktree. Feedback was not started.");
   }
 
-  const run: RunRecord = resume ? { ...resume, status: "running", ownerPid: process.pid, finishedAt: undefined, archivedAt: undefined, error: undefined, budgetBlockedStage: undefined } : {
+  const run: RunRecord = resume ? { ...resume, status: "running", ownerPid: process.pid, finishedAt: undefined, archivedAt: undefined, error: undefined, budgetBlockedStage: undefined, pausedAfter: undefined } : {
     id,
     kind,
     target: target.name,
@@ -423,7 +423,12 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
   };
 
   try {
-    if (target.checksDocker) await requireDockerChecks(deps.control?.stopSignal);
+    if (target.checksDocker || run.dockerCleanup) await requireDockerChecks(deps.control?.stopSignal);
+    if (run.dockerCleanup) {
+      await removeCheckContainer(run.dockerCleanup);
+      delete run.dockerCleanup;
+      deps.store.save(run);
+    }
     const missingReferences = missingReferencePermissions(request, referenceUrls);
     const recorded = new Map((run.references ?? []).map((check) => [check.url ?? check.label, check]));
     const saveReference = (check: ReferenceCheck) => {
@@ -849,6 +854,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
       if (!cloudRelease.passed) return finish("failed");
     }
     if (kind === "bug") {
+      pauseBeforeStage(run, deps.control, ["bug-verification"]);
       const head = run.stages.findLast((stage) => stage.commit)?.commit ?? baseSha;
       log("▸ bug verification · comparing the original and final commits");
       run.bugVerification = await verifyBugFix(run, head, deps.config.worktreeRoot, deps.gateTimeoutMs, deps.control?.stopSignal);
@@ -856,6 +862,12 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
     }
     return finish("passed");
   } catch (err) {
+    if (err instanceof DockerCleanupError) {
+      run.dockerCleanup = err.container;
+      run.error = err.message;
+      log(`  error: ${run.error}`);
+      return finish("error");
+    }
     if (deps.control?.stopped || err instanceof RunStoppedError) return finish("stopped");
     run.error = err instanceof Error ? err.message : String(err);
     if (err instanceof BudgetReachedError) {
@@ -921,13 +933,25 @@ function budgetReached(run: RunRecord, stage: StageName): BudgetReachedError {
     `Approve a higher limit in the dashboard to continue this run.`);
 }
 
+function pauseBeforeStage(run: RunRecord, control: RunControl | undefined, next: string[]) {
+  if (control?.stopped) throw new RunStoppedError();
+  if (!control?.pauseRequested) return;
+  const last = run.stages.at(-1);
+  if (!last || next.includes(last.name) || !["passed", "failed"].includes(last.status)) return;
+  run.pausedAfter = last.parallel ? "parallel reviews" : last.name;
+  throw new RunStoppedError();
+}
+
 async function runParallelReviews(specs: [StageSpec, StageSpec], run: RunRecord, deps: StageDeps) {
+  const stages = specs.map(({ name }) => name);
+  pauseBeforeStage(run, deps.control, stages);
   const abort = new AbortController();
-  const group: ParallelReviews = { signal: abort.signal, active: new Set(specs.map(({ name }) => name)), reserved: new Map() };
+  const group: ParallelReviews = { signal: abort.signal, active: new Set(stages), reserved: new Map() };
   const head = await git(["rev-parse", "HEAD"], run.worktree);
   const snapshots: Awaited<ReturnType<typeof detachedWorktree>>[] = [];
   try {
     for (const _ of specs) snapshots.push(await withRepoLock(run.repo, () => detachedWorktree(run.repo, deps.config.worktreeRoot, head)));
+    pauseBeforeStage(run, deps.control, stages);
     const results = await Promise.allSettled(specs.map((spec, i) => runStage({ ...spec, isolated: { worktree: snapshots[i]!.worktree, group } }, run, deps)
       .catch((error) => { abort.abort(); throw error; })
       .finally(() => { group.active.delete(spec.name); group.reserved.delete(spec.name); })));
@@ -1005,8 +1029,9 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     };
   }
 
+  if (!group) pauseBeforeStage(run, control, [spec.name]);
   // Runs without live controls keep the existing budget check before creating a stage record.
-  if (!control && outOfBudget(run)) throw budgetReached(run, spec.name);
+  if (!control && !previous?.pendingDockerCheck && outOfBudget(run)) throw budgetReached(run, spec.name);
   const stage: StageRecord = previous ?? { name: spec.name, role: spec.role.name, status: "running", attempts: [] };
   if (!previous) run.stages.push(stage);
   stage.status = "running";
@@ -1015,6 +1040,16 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
   deps.store.save(run);
 
   const reviewed = deps.checkpoints?.stages.includes(spec.name) ?? false;
+  const pending = stage.pendingDockerCheck;
+  const digest = (snapshot: string) => createHash("sha256").update(snapshot).digest("hex");
+  const pendingSnapshot = pending && deps.checksDocker && !group &&
+    await worktreeSnapshot(cwd).catch(() => undefined);
+  const reusable = pendingSnapshot && pending?.snapshot === digest(pendingSnapshot) ? pending.attempt : undefined;
+  if (pending && !reusable) {
+    stage.attempts.push({ ...pending.attempt, interrupted: "interrupted" });
+    delete stage.pendingDockerCheck;
+    deps.store.save(run);
+  }
   let verifiedSnapshot: string | undefined;
   const freshRepair = spec.repairing && (deps.repairStage === spec.name || last?.role !== spec.role.name);
   // A resumed parallel stage gets a new snapshot path and starts a fresh provider session.
@@ -1025,8 +1060,8 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
   let summary = last?.summary ?? "";
   if (previous) {
     const events = deps.store.events(run.id).filter((event) => event.stage === spec.name);
-    const unfinished = events.findLast((event) => event.type === "attempt_start" &&
-      typeof event.attempt === "number" && event.attempt > (last?.attempt ?? 0));
+    const unfinished = !reusable && events.findLast((event) => event.type === "attempt_start" &&
+      typeof event.attempt === "number" && event.attempt > (stage.attempts.at(-1)?.attempt ?? 0));
     if (unfinished) {
       const sessionEvent = events.findLast((event) => event.type === "session" && event.attempt === unfinished.attempt);
       const provider = unfinished.provider === "codex" ? "codex" : "claude";
@@ -1056,6 +1091,14 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
   for (let attempt = (stage.attempts.at(-1)?.attempt ?? 0) + 1; ; attempt++) {
     if (control?.stopped || group?.signal.aborted) return done("stopped");
     const directive = control?.takeDirective();
+    const saved = reusable?.attempt === attempt && !directive ? reusable : undefined;
+    if (reusable?.attempt === attempt && directive) {
+      stage.attempts.push({ ...reusable, interrupted: "redirected" });
+      delete stage.pendingDockerCheck;
+      run.totals = { ...sumAttempts(run), durationMs: run.totals.durationMs };
+      deps.store.save(run);
+      attempt++;
+    }
     const switching = directive?.provider && directive.provider !== run.provider;
     if (switching && directive?.provider) {
       const provider = directive.provider;
@@ -1074,7 +1117,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     const left = budgetLeft(run);
     const allowance = group && left !== undefined ?
       (left - [...group.reserved.values()].reduce((a, b) => a + b, 0)) / Math.max(1, group.active.size - group.reserved.size) : left;
-    if (allowance !== undefined && allowance + 1e-9 < MIN_ATTEMPT_BUDGET_USD) {
+    if (!saved && allowance !== undefined && allowance + 1e-9 < MIN_ATTEMPT_BUDGET_USD) {
       if (!previous && attempt === 1) {
         run.stages.splice(run.stages.indexOf(stage), 1);
         deps.store.save(run);
@@ -1144,13 +1187,14 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
       askHuman ? humanAvailableNote() : "",
       instructions?.length ? `Updated instructions from the user (latest last):\n${instructions.join("\n\n")}` : "",
     ].filter(Boolean).join("\n\n");
-    deps.store.event(run.id, { stage: spec.name, attempt, provider, type: "attempt_start", prompt: attemptPrompt });
+    if (saved) deps.store.event(run.id, { stage: spec.name, attempt, type: "gate_resume" });
+    else deps.store.event(run.id, { stage: spec.name, attempt, provider, type: "attempt_start", prompt: attemptPrompt });
 
     // A runner that throws is treated like one that reports an error, so the stage is closed
     // properly (failed) instead of being left "running" in the record.
     const runner = deps.runnerForProvider?.(provider) ?? deps.runner;
     const browserInspections: string[] = [];
-    const result = await runner
+    const result: AgentResult = saved ? { ...saved, ok: saved.agentOk, error: saved.agentError, structured: saved.output } : await runner
       .run({
         role: spec.role,
         prompt: attemptPrompt,
@@ -1190,7 +1234,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     summary = result.summary || summary;
     if (!result.ok) log(`    agent stopped: ${result.error ?? "unknown error"}`);
 
-    const base = {
+    const base = saved ?? {
       attempt,
       ...(spec.repairing ? { role: spec.role.name } : {}),
       provider,
@@ -1208,15 +1252,16 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
 
     // Backstop for the lane hook: an agent can still write files through Bash.
     // For read-only roles every change is out of lane, so this undoes anything they touched.
-    const outOfLane = (await changedFiles(cwd)).filter((f) => !inLane(f, spec.lane));
-    if (outOfLane.length > 0) {
+    const outOfLane = saved ? saved.revertedFiles ?? [] : (await changedFiles(cwd)).filter((f) => !inLane(f, spec.lane));
+    if (!saved && outOfLane.length > 0) {
       await revertFiles(cwd, outOfLane);
       log(`    reverted out-of-lane changes: ${outOfLane.join(", ")}`);
     }
 
-    const recordInterruption = (gates: GateRecord[] = []) => {
-      const interrupted = control?.stopped || group?.signal.aborted ? "stopped" : "redirected";
+    const recordInterruption = (gates: GateRecord[] = [], interrupted: AttemptRecord["interrupted"] =
+      control?.stopped || group?.signal.aborted ? "stopped" : "redirected") => {
       group?.reserved.delete(spec.name);
+      delete stage.pendingDockerCheck;
       stage.attempts.push({ ...base, interrupted, revertedFiles: outOfLane.length ? outOfLane : undefined, gates, passed: false });
       run.totals = { ...sumAttempts(run), durationMs: run.totals.durationMs };
       deps.store.event(run.id, { stage: spec.name, attempt, type: "attempt_interrupted", interrupted });
@@ -1232,6 +1277,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     // result. Running the gates now would grade the untouched code and could report a false pass,
     // and retrying would fail the same way. Only hitting a turn or budget cap still gets graded.
     if (!result.ok && !LIMIT_ERRORS.has(result.error ?? "")) {
+      delete stage.pendingDockerCheck;
       stage.attempts.push({ ...base, revertedFiles: outOfLane.length ? outOfLane : undefined, gates: [], passed: false });
       done("failed");
       throw new Error(`${spec.role.name} agent could not run: ${result.error ?? "unknown error"}`);
@@ -1243,11 +1289,26 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     if (noChanges) log(`    ✗ no changes in the worktree`);
 
     // Gates run here, by the pipeline, regardless of what the agent claims.
-    verifiedSnapshot = reviewed && spec.name === "triage" && !noChanges ? await worktreeSnapshot(cwd) : undefined;
+    const dockerCheck = deps.checksDocker && spec.gates.length && !group && !noChanges;
+    verifiedSnapshot = (dockerCheck || reviewed && spec.name === "triage" && !noChanges) ? await worktreeSnapshot(cwd) : undefined;
+    if (saved && verifiedSnapshot && pending?.snapshot !== digest(verifiedSnapshot)) {
+      recordInterruption([], "interrupted");
+      prompt = `${spec.prompt}\n\nThe worktree changed before the Docker check resumed. Review the saved edits before continuing.`;
+      continue;
+    }
+    if (dockerCheck && verifiedSnapshot) {
+      stage.pendingDockerCheck = { snapshot: digest(verifiedSnapshot), attempt: {
+        ...base, revertedFiles: outOfLane.length ? outOfLane : undefined, gates: [], passed: false, output: result.structured,
+      } };
+      deps.store.save(run);
+    }
     const { gates, failed } = noChanges ? { gates: [], failed: undefined } :
       await runStageGates(spec, run, deps, attempt, signal).catch((error: unknown) => {
         if (error instanceof Error && isProjectCheckSandboxError(error.message)) {
-          stage.attempts.push({ ...base, revertedFiles: outOfLane.length ? outOfLane : undefined, gates: [], passed: false });
+          if (!stage.pendingDockerCheck || control?.stopped) {
+            delete stage.pendingDockerCheck;
+            stage.attempts.push({ ...base, revertedFiles: outOfLane.length ? outOfLane : undefined, gates: [], passed: false });
+          }
           done("stopped");
         }
         throw error;
@@ -1276,6 +1337,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
       output: judgement?.output,
       passed,
     };
+    delete stage.pendingDockerCheck;
     stage.attempts.push(record);
     group?.reserved.delete(spec.name);
     run.totals = { ...sumAttempts(run), durationMs: run.totals.durationMs };
@@ -1357,12 +1419,22 @@ async function runStageGates(spec: StageSpec, run: RunRecord, deps: StageDeps, a
     const docker = browser ? undefined : deps.checksDocker;
     const runner = docker ? "docker" : undefined;
     deps.store.event(run.id, { stage: spec.name, attempt, type: "gate_start", command, runner });
+    const startedAt = new Date().toISOString();
+    const observer: DockerCheckObserver | undefined = docker ? {
+      progress: (phase) => deps.store.event(run.id, { stage: spec.name, attempt, type: "docker_progress", command, phase, startedAt }),
+      container: !spec.isolated ? (name) => {
+        run.dockerCleanup = name;
+        deps.store.save(run);
+      } : undefined,
+    } : undefined;
     const gate = browser
       ? await checkBrowser(worktree, deps.gateTimeoutMs, signal)
-      : await sh(command, worktree, deps.gateTimeoutMs, signal, docker);
+      : await sh(command, worktree, deps.gateTimeoutMs, signal, docker, observer);
     if (signal?.aborted) break;
     // Triage expects a failing command. Final regression verification checks the named assertion separately.
     const wrongWay = spec.expectGateFailure ? gate.code === 0 || gate.timedOut : gate.code !== 0;
+    if (docker) deps.store.event(run.id, { stage: spec.name, attempt, type: "docker_result", command,
+      outcome: gate.timedOut ? "timed out" : wrongWay ? "failed" : "passed" });
     gates.push({
       command,
       runner,

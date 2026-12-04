@@ -1,6 +1,6 @@
 # shipyard
 
-A local crew of specialist Claude Code and Codex agents that builds features and fixes bugs in other git repos. A deterministic pipeline runs the roles, with test gates, worktree isolation, lane guards and an eval suite. TypeScript on Node 22+, run with `tsx` (no build step).
+A local crew of specialist Claude Code and Codex agents that builds features and fixes bugs in other git repos. A deterministic pipeline runs the roles, with test gates, worktree isolation, lane guards and an eval suite. TypeScript on Node 22.13+ (22.x) or 23.4+, run with `tsx` (no build step).
 
 ## Both providers
 

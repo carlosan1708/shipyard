@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { ATTACHMENT_REQUEST_LIMIT } from "../attachments.ts";
 import { dirname, join } from "node:path";
 import { CODEX_EFFORTS, EFFORTS, SHIPYARD_ROOT, type ShipyardConfig } from "../config.ts";
+import { dockerReadiness, startDockerDesktop, type DockerCommand } from "../docker-check.ts";
 import { IMPLEMENTERS, OPTIONAL_STAGES, STAGES } from "../pipeline.ts";
 import { CHAT_LIMIT, ChatProviderError } from "./chat.ts";
 import { CHAT_HISTORY_LIMIT, ChatHistoryInputError } from "./chat-history.ts";
@@ -28,6 +29,7 @@ export interface UiServerOptions {
   demo?: boolean;
   uiDir?: string;
   revision?: string;
+  dockerCommand?: DockerCommand;
 }
 
 export interface UiServer {
@@ -67,6 +69,9 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
   const assets = new Map(Object.entries(STATIC).map(([path, { file, type }]) =>
     [path, { type, content: readFileSync(join(uiDir, file)) }] as const));
   const clients = new Set<http.ServerResponse>();
+  let dockerProbe: ReturnType<typeof dockerReadiness> | undefined;
+  let dockerStarting: Promise<boolean> | undefined;
+  let historyBackup: Promise<string> | undefined;
   let port = 0;
 
   const broadcast = (message: LiveMessage) => {
@@ -115,6 +120,19 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
       const asset = assets.get(url.pathname);
       if (req.method === "GET" && asset) return sendAsset(res, asset);
 
+      if (url.pathname === "/api/docker" && (req.method === "GET" || req.method === "POST")) {
+        const targets = opts.manager.targets().filter(({ checksDocker }) => checksDocker).map(({ name }) => name);
+        if (req.method === "GET") {
+          if (!targets.length) return json(res, 200, { state: "not-required", targets });
+          dockerProbe ??= dockerReadiness(opts.dockerCommand).finally(() => { dockerProbe = undefined; });
+          return json(res, 200, { ...await dockerProbe, targets });
+        }
+        if (!targets.length) throw new UserError("None of the configured projects need Docker for their checks.");
+        dockerStarting ??= startDockerDesktop(opts.dockerCommand).finally(() => { dockerStarting = undefined; });
+        if (!await dockerStarting) throw new UserError("Could not start Docker Desktop. Open Docker Desktop, then check again.");
+        return json(res, 202, { accepted: true });
+      }
+
       if (req.method === "GET" && url.pathname === "/api/state") {
         return json(res, 200, {
           config: { ...opts.config, demo: Boolean(opts.demo), canAddTargets: opts.manager.canAddTargets, canCloneTargets: opts.manager.canAddTargets },
@@ -131,9 +149,20 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
           targets: opts.manager.targets().map((t) => ({ name: t.name, path: t.path, e2e: Boolean(t.e2e), browserAccess: t.browserAccess })),
           runs: opts.manager.store.list(),
           active: opts.manager.activeRunIds(),
+          pauseRequested: opts.manager.pauseRequestedRunIds(),
           inbox: opts.manager.inbox(),
           referenceHandoffs: opts.manager.referenceHandoffStatuses(),
         });
+      }
+
+      if (req.method === "PATCH" && url.pathname === "/api/runs") {
+        const body = await readJson(req) as { ids?: unknown; archived?: unknown } | null;
+        return json(res, 200, opts.manager.setArchivedRuns(body?.ids, body?.archived));
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/deployments/branch") {
+        const body = await readJson(req) as Record<string, unknown> | null;
+        return json(res, 202, await opts.manager.branchDeployment(body ?? {}));
       }
 
       const runMatch = url.pathname.match(/^\/api\/runs\/([\w-]+)$/);
@@ -289,7 +318,15 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
         return;
       }
 
-      if (req.method === "GET" && url.pathname === "/api/chat/history") return json(res, 200, { chats: opts.manager.chatHistory.list() });
+      if (req.method === "GET" && url.pathname === "/api/chat/history") {
+        return json(res, 200, { chats: opts.manager.chatHistory.list(url.searchParams.get("q") ?? "") });
+      }
+
+      if (req.method === "GET" && url.pathname === "/api/history/storage") return json(res, 200, opts.manager.store.history.describe());
+      if (req.method === "POST" && url.pathname === "/api/history/backup") {
+        historyBackup ??= opts.manager.store.history.backup().finally(() => { historyBackup = undefined; });
+        return json(res, 201, { path: await historyBackup });
+      }
 
       const chatMatch = url.pathname.match(/^\/api\/chat\/history\/([a-f0-9-]+)$/i);
       if (chatMatch && req.method === "GET") {
@@ -393,6 +430,7 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
       for (const res of clients) res.end();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      await historyBackup?.catch(() => {});
     },
   };
 }

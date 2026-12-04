@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
@@ -75,7 +75,12 @@ test("Shipyard chat uses the selected provider and validates suggestions without
     ] } };
   };
   const messages = [{ role: "user", content: "I want pagination." }, { role: "assistant", content: "Which repo?" }, { role: "user", content: "Use the selected repo." }];
-  const claude = new FakeRunner([respond]);
+  const claude = new FakeRunner([respond, (req) => {
+    const prompt = JSON.parse(req.prompt);
+    assert.deepEqual(prompt.targets.map(({ name }: { name: string }) => name), ["api"]);
+    assert.equal(prompt.run.request, "Add API pagination");
+    return { structured: { text: "The original request is API pagination.", options: [] } };
+  }]);
   const codex = new FakeRunner([respond]);
   const manager = new RunManager({ config, roles: loadRoles(), runner: claude, codexRunner: codex });
   const server = await startUiServer({ manager, config });
@@ -97,6 +102,16 @@ test("Shipyard chat uses the selected provider and validates suggestions without
     assert.equal(claude.calls.length, 1);
     assert.deepEqual(manager.activeRunIds(), []);
     assert.deepEqual(manager.store.list(), []);
+    const ended = new Date().toISOString();
+    const id = "completed-api-run";
+    manager.store.save({ id, target: "api", kind: "feature", status: "passed", request: "Add API pagination", tags: [],
+      createdAt: ended, finishedAt: ended, repo: dir, worktree: dir, branch: "shipyard/completed-api-run", baseSha: "a".repeat(40), stages: [],
+      totals: { durationMs: 0, attempts: 0, costUsd: 0, turns: 0, reviewWaitMs: 0 } });
+    assert.equal((await post({ messages, runId: id, target: "web", provider: "claude" })).status, 400);
+    assert.equal(claude.calls.length, 1);
+    const scoped = await post({ messages, runId: id, target: "api", provider: "claude" });
+    assert.equal(scoped.status, 200, scoped.body);
+    assert.equal(JSON.parse(scoped.body).text, "The original request is API pagination.");
   } finally {
     await Promise.all([manager.shutdown(), server.close()]);
     rmSync(dir, { recursive: true, force: true });
@@ -112,6 +127,13 @@ test("Shipyard chat history persists across server starts and merges saves from 
   const messages = Array.from({ length: 44 }, (_, index) => ({ id: randomUUID(), role: "user",
     content: index ? `Saved message ${index + 1}` : "Remember that the original goal is a read-only dashboard." }));
   const failure = { id: randomUUID(), role: "assistant", failure: { code: "provider-timeout" } };
+  const legacyDirectory = join(config.runsDir, ".chat-history");
+  const legacyFile = join(legacyDirectory, `${id}.json`);
+  const date = "2026-01-01T10:00:00.000Z";
+  const legacy = JSON.stringify({ id, context, createdAt: date, updatedAt: date, title: messages[0]!.content,
+    messageCount: 1, messages: messages.slice(0, 1), removed: [] });
+  mkdirSync(legacyDirectory, { recursive: true });
+  writeFileSync(legacyFile, legacy);
   const runner = new FakeRunner([(req) => {
     const prompt = JSON.parse(req.prompt);
     assert.equal(prompt.earlierConversation[0].content, messages[0]!.content);
@@ -145,10 +167,25 @@ test("Shipyard chat history persists across server starts and merges saves from 
     const auth = { "x-shipyard-token": second.token };
     const loaded = await request(second.port, path, { headers: auth });
     assert.equal(loaded.status, 200);
+    assert.equal(readFileSync(legacyFile, "utf8"), legacy);
     assert.deepEqual(JSON.parse(loaded.body).chat.messages, messages);
     assert.deepEqual(JSON.parse(loaded.body).chat.context, context);
     const listed = await request(second.port, "/api/chat/history", { headers: auth });
     assert.deepEqual(JSON.parse(listed.body).chats.find((entry: { id: string }) => entry.id === linkedId).runIds, ["revision-run", "original-run"]);
+    const search = await request(second.port, "/api/chat/history?q=Saved%20message%2044", { headers: auth });
+    assert.deepEqual(JSON.parse(search.body).chats.map((entry: { id: string }) => entry.id), [id]);
+    const storage = await request(second.port, "/api/history/storage", { headers: auth });
+    assert.equal(JSON.parse(storage.body).imported.chats, 1);
+    assert.equal(JSON.parse(storage.body).chats, 2);
+    const backup = await request(second.port, "/api/history/backup", { headers: auth, method: "POST" });
+    assert.equal(backup.status, 201, backup.body);
+    const backupPath = JSON.parse(backup.body).path;
+    const restoreConfig = parseConfig({ runsDir: "restored", targets: {} }, dir);
+    mkdirSync(restoreConfig.runsDir);
+    copyFileSync(backupPath, join(restoreConfig.runsDir, "shipyard.sqlite3"));
+    const restored = new RunManager({ config: restoreConfig, roles: loadRoles(), runner });
+    try { assert.deepEqual(restored.chatHistory.get(id)?.messages, messages); }
+    finally { await restored.shutdown(); }
     const reply = await request(second.port, "/api/chat", { method: "POST", headers: auth, body: {
       conversationId: id, firstRecentId: messages[42]!.id, messages: [{ role: "user", content: "What was the original decision?" }],
     } });
@@ -920,6 +957,117 @@ test("steer interrupts a Claude question, then switching at a checkpoint continu
     assert.equal(manager.store.get(id)?.archivedAt, undefined);
   } finally {
     await Promise.all([manager.shutdown(), server.close()]);
+  }
+});
+
+for (const provider of ["claude", "codex"] as const) {
+  test(`a pause requested at a checkpoint saves the step and resumes at the next one (${provider})`, { timeout: 30_000 }, async () => {
+    const { config } = await makeManager([]);
+    const runner = new FakeRunner([fix, (req) => {
+      writeFiles(req.cwd, { "e2e/add.e2e.test.js": UNIT_TEST });
+    }]);
+    const manager = new RunManager({ config, roles: loadRoles(), runner, codexRunner: runner });
+    const token = "p".repeat(48);
+    const server = await startUiServer({ manager, config, token });
+    const id = manager.start({ target: "t0", kind: "feature", request: "Fix addition", crew: ["e2e"], checkpoints: ["implement"], provider });
+    const headers = { "x-shipyard-token": token };
+    const api = (path: string, method = "GET", body?: unknown) => request(server.port, `/api/${path}`, { method, headers, body });
+    const control = (action: string) => api(`runs/${id}/control`, "POST", { action });
+    const pausedIds = async () => JSON.parse((await api("state")).body).pauseRequested;
+    try {
+      const checkpoint = await nextItem(manager, (item) => item.kind === "checkpoint");
+      assert.equal((await control("pause-after-step")).status, 202);
+      assert.deepEqual(await pausedIds(), [id]);
+      assert.equal((await control("cancel-pause")).status, 202);
+      assert.deepEqual(await pausedIds(), []);
+      assert.equal((await control("pause-after-step")).status, 202);
+      assert.ok(manager.inbox().some((item) => item.id === checkpoint.id));
+      assert.ok(!runner.calls[0]?.signal?.aborted);
+      manager.answer(checkpoint.id, { kind: "checkpoint", action: "continue" });
+      const paused = await manager.whenDone(id);
+      assert.equal(paused?.status, "stopped");
+      assert.equal(paused?.pausedAfter, "implement");
+      assert.deepEqual(paused?.stages.map(({ name }) => name), ["implement"]);
+      assert.ok(paused?.stages[0]?.commit);
+      assert.deepEqual(await pausedIds(), []);
+
+      assert.equal((await api(`runs/${id}/resume`, "POST")).status, 202);
+      const resumed = await manager.whenDone(id);
+      assert.equal(resumed?.status, "passed");
+      assert.equal(resumed?.provider, provider);
+      assert.equal(resumed?.pausedAfter, undefined);
+      assert.deepEqual(resumed?.stages.map(({ name }) => name), ["implement", "e2e"]);
+      assert.equal(runner.calls.length, 2);
+      assert.equal(resumed?.stages[0]?.commit, paused?.stages[0]?.commit);
+    } finally {
+      await Promise.all([manager.shutdown(), server.close()]);
+    }
+  });
+}
+
+test("bulk archiving keeps active runs and restores the same saved worktrees", { timeout: 20_000 }, async () => {
+  const { manager, config } = await makeManager([fix]);
+  const token = "a".repeat(48);
+  const server = await startUiServer({ manager, config, token });
+  const bulk = (ids: string[], archived: boolean) => request(server.port, "/api/runs", {
+    headers: { "x-shipyard-token": token }, method: "PATCH", body: { ids, archived },
+  });
+  try {
+    const id = manager.start({ target: "t0", kind: "feature", request: "Fix addition", crew: [], checkpoints: [] });
+    const finished = await manager.whenDone(id);
+    assert.equal(finished?.status, "passed");
+    assert.ok(finished);
+    const saved = manager.store.get(id);
+    assert.ok(saved);
+    manager.store.save({ ...finished, id: "active-run", status: "running", finishedAt: undefined, ownerPid: process.pid });
+    manager.store.save({ ...finished, id: "stopped-run", status: "stopped" });
+
+    assert.equal((await bulk([id, "../outside"], true)).status, 400);
+    assert.equal(manager.store.get(id)?.archivedAt, undefined);
+    const visibleWhenBroadcast: Array<[boolean, boolean]> = [];
+    manager.bus.on("message", (message) => {
+      if (message.type === "run" && message.run.archivedAt) {
+        visibleWhenBroadcast.push([Boolean(manager.store.get(id)?.archivedAt), Boolean(manager.store.get("stopped-run")?.archivedAt)]);
+      }
+    });
+    const archive = await bulk([id, "active-run", "stopped-run", id, "missing-run"], true);
+    assert.equal(archive.status, 200);
+    assert.deepEqual(JSON.parse(archive.body), {
+      updated: [id, "stopped-run"],
+      skipped: [{ id: "active-run", reason: "This run is active in another Shipyard process" }, { id: "missing-run", reason: "No such run" }],
+    });
+    assert.deepEqual(visibleWhenBroadcast, [[true, true], [true, true]]);
+    assert.ok(manager.store.get(id)?.archivedAt);
+    assert.ok(manager.store.get("stopped-run")?.archivedAt);
+    assert.equal(manager.store.get("active-run")?.archivedAt, undefined);
+
+    assert.equal((await bulk([id, "stopped-run"], false)).status, 200);
+    assert.deepEqual(manager.store.get(id), saved);
+    assert.equal(manager.store.get("stopped-run")?.archivedAt, undefined);
+    assert.ok(existsSync(finished.worktree));
+  } finally {
+    await Promise.all([manager.shutdown(), server.close()]);
+  }
+});
+
+test("a bug run honors a pause before final regression verification", { timeout: 30_000 }, async () => {
+  const { manager } = await makeManager([fix]);
+  const id = manager.start({ target: "t0", kind: "bug", request: "Fix addition", crew: [], checkpoints: ["implement"] });
+  try {
+    const checkpoint = await nextItem(manager, (item) => item.kind === "checkpoint");
+    manager.controlRun(id, { action: "pause-after-step" });
+    manager.answer(checkpoint.id, { kind: "checkpoint", action: "continue" });
+    const paused = await manager.whenDone(id);
+    assert.equal(paused?.status, "stopped");
+    assert.equal(paused?.pausedAfter, "implement");
+    assert.equal(paused?.bugVerification, undefined);
+
+    manager.resume(id);
+    const resumed = await manager.whenDone(id);
+    assert.equal(resumed?.status, "passed");
+    assert.ok(resumed?.bugVerification);
+  } finally {
+    await manager.shutdown();
   }
 });
 
@@ -1782,6 +1930,42 @@ else if (endpoint.endsWith("/dispatches") && args.includes("POST")) {
     assert.equal(unconfigured.review, undefined);
     assert.match(unconfigured.details.join(" "), /Configure the Azure workflow/);
     target.deployments = { aws: { workflow: "aws.yml", environment: "aws-prod" }, azure: { workflow: "azure.yml", environment: "azure-prod" } };
+    const branchRequest = await request(server.port, "/api/chat", {
+      method: "POST", headers: { "x-shipyard-token": server.token }, body: {
+        target: "t0", messages: [{ role: "user", content: "haz deploy de lo que esté en main" }],
+      },
+    });
+    assert.equal(branchRequest.status, 200, branchRequest.body);
+    const branchAnswer = JSON.parse(branchRequest.body).runAnswer;
+    const branchSource = { target: "t0", repository, branch: "main", head };
+    assert.deepEqual(branchAnswer.branchDeployment.source, branchSource);
+    assert.deepEqual(branchAnswer.branchDeployment.providers, ["aws", "azure"]);
+    assert.equal((runner as FakeRunner).calls.length, 1, "looking up the branch does not call the agent");
+    const beginBranchReview = (source: object) => request(server.port, "/api/deployments/branch", {
+      method: "POST", headers: { "x-shipyard-token": server.token }, body: { source, provider: "aws" },
+    });
+    assert.equal((await beginBranchReview({ ...branchSource, repository: "https://github.com/octo/other-project" })).status, 400);
+    const branchStarted = await beginBranchReview(branchSource);
+    assert.equal(branchStarted.status, 202, branchStarted.body);
+    const branchId = JSON.parse(branchStarted.body).run.id as string;
+    const branchWaiting = (await manager.whenDone(branchId))!;
+    assert.equal(branchWaiting.deployment?.phase, "approval", branchWaiting.error ?? "");
+    assert.equal(branchWaiting.deployment.sourceRunId, undefined);
+    assert.equal(branchWaiting.deployment.workflowReview?.head, head);
+    const branchStatus = await request(server.port, "/api/chat", {
+      method: "POST", headers: { "x-shipyard-token": server.token }, body: {
+        runId: branchId, target: "t0", messages: [{ role: "user", content: "¿Ya lo publicaste?" }],
+      },
+    });
+    assert.equal(JSON.parse(branchStatus.body).runAnswer.heading, "Deployment awaits approval");
+    assert.equal(existsSync(calls), false);
+    writeFileSync(ref, "f".repeat(40));
+    assert.equal((await post(branchId, "deployment", { action: "deploy", confirm: true, token: branchWaiting.deployment.workflowReview?.token })).status, 200);
+    const staleBranch = await manager.whenDone(branchId);
+    assert.match(staleBranch?.error ?? "", /branch moved after review/);
+    assert.equal(existsSync(calls), false);
+    writeFileSync(ref, head);
+
     const generic = await question("I merged the PR. Deploy it now.");
     assert.equal(generic.review, undefined);
     assert.deepEqual(generic.actions.slice(0, 2).map(({ action }: { action: string }) => action), ["aws-release", "azure-release"]);
@@ -1851,6 +2035,7 @@ test("a Cloud Run release requires approval of the exact service and image befor
   const fake = tempDir("sy-gcloud-");
   const log = join(fake, "calls");
   const deployed = join(fake, "deployed");
+  const exposedRevision = join(fake, "live-revision");
   const originalPath = process.env.PATH;
   try {
     const run = await manager.whenDone(id);
@@ -1871,7 +2056,8 @@ const json = (value) => console.log(JSON.stringify(value));
 if (args[0] === "auth") console.log("operator@example.test");
 else if (args[0] === "config") console.log("(unset)");
 else if (command === "run services describe" && args.some((arg) => arg.includes("status.traffic"))) {
-  json({ status: { traffic: [{ revisionName: "portfolio-previous", percent: 100 }] } });
+  const current = ${JSON.stringify(exposedRevision)};
+  json({ status: { traffic: [{ revisionName: fs.existsSync(current) ? fs.readFileSync(current, "utf8") : "portfolio-previous", percent: 100 }] } });
 } else if (command === "run services describe") {
   json({ metadata: { uid: "service-id" }, spec: { template: { spec: { containers: [{}], serviceAccountName: "runtime@example.test" } } } });
 } else if (command === "run revisions list") {
@@ -1903,6 +2089,10 @@ else process.exitCode = 1;
     assert.equal((await post(approval)).status, 400);
     const reviewedAgain = JSON.parse((await post(target)).body).review;
     assert.equal((await post({ ...approval, token: reviewedAgain.token })).status, 200);
+    const traffic = () => manager.answerRunQuestion(id, "What traffic does the Cloud Run revision receive?");
+    assert.match((await traffic()).details.join(" "), /currently receives 0%/);
+    writeFileSync(exposedRevision, review.revision);
+    assert.match((await traffic()).details.join(" "), /currently receives 100%/);
     const updates = readFileSync(log, "utf8").split("\n").filter(Boolean)
       .map((line) => JSON.parse(line) as string[]).filter((args) => args[2] === "update");
     assert.equal(updates.length, 1);

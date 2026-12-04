@@ -54,7 +54,7 @@ export function chatResearch(output: unknown, searched: boolean, pages: Set<stri
 
 /** Keep precise run-status and handoff questions grounded in Shipyard's own records. */
 export function isLocalRunQuestion(question: string): boolean {
-  const text = question.trim().toLowerCase().replace(/[.!?]+$/, "");
+  const text = question.trim().toLowerCase().replace(/^¿/, "").replace(/[.!?]+$/, "");
   return [
     /^(?:what(?:'s| is) (?:the )?(?:run )?status|(?:run )?status|what(?:'s| is) next|what now)$/,
     /^(?:what changed|(?:which|what) files changed|show (?:the )?(?:diff|test results))$/,
@@ -62,6 +62,7 @@ export function isLocalRunQuestion(question: string): boolean {
     /^(?:which|what) (?:project |unit |e2e )?(?:tests?|checks?) (?:passed|failed)$/,
     /^(?:was|is) (?:the )?(?:pr|pull request) merged$/,
     /^(?:is it (?:live|deployed)|(?:check|verify) (?:the )?(?:live site|live deployment|deployment status))$/,
+    /^(?:(?:what traffic does the )?cloud run (?:revision receive|traffic)|ya (?:lo )?(?:publicaste|desplegaste)|(?:ya )?est[aá] en producci[oó]n|(?:cu[aá]nto )?tr[aá]fico (?:recibe )?(?:cloud run|la revisi[oó]n))$/,
     /^deploy(?: (?:it|this|now)){0,3}(?: (?:on|to) (?:firebase|aws|azure))?$/,
     /^i (?:just )?merged (?:the )?(?:pr|pull request)[.!]\s+deploy (?:it|this)(?: now)?$/,
   ].some((pattern) => pattern.test(text));

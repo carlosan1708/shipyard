@@ -4,6 +4,7 @@ import { copyFile, lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
+import { setTimeout as wait } from "node:timers/promises";
 import type { DockerChecks } from "./config.ts";
 import type { ExecResult } from "./exec.ts";
 import { checkCommand } from "./guards.ts";
@@ -12,9 +13,15 @@ const workspace = "/shipyard-workspace";
 const diagnosticLimit = 96_000;
 const gitFiles = promisify(execFile);
 export const DOCKER_CHECK_ERROR = "Could not run the project check in Docker:";
+const missingDocker = "Docker CLI was not found. Install and start Docker with Linux containers, then retry.";
 
 export type DockerCommand = (args: string[], options: { timeoutMs: number; signal?: AbortSignal }) =>
   Promise<{ code: number; output: string; timedOut: boolean }>;
+
+export interface DockerCheckObserver {
+  container?: (name: string | undefined) => void;
+  progress?: (phase: "snapshot" | "image" | "pull" | "setup" | "test" | "cleanup") => void;
+}
 
 const docker: DockerCommand = (args, { timeoutMs, signal }) => new Promise((resolve) => {
   const child = spawn("docker", args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
@@ -24,7 +31,7 @@ const docker: DockerCommand = (args, { timeoutMs, signal }) => new Promise((reso
   child.stdout?.setEncoding("utf8").on("data", capture);
   child.stderr?.setEncoding("utf8").on("data", capture);
   child.on("error", (error: NodeJS.ErrnoException) => capture(error.code === "ENOENT" ?
-    "Docker CLI was not found. Install and start Docker with Linux containers, then retry." : error.message));
+    missingDocker : error.message));
   const stop = () => { child.kill("SIGKILL"); };
   const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
   signal?.addEventListener("abort", stop, { once: true });
@@ -36,13 +43,33 @@ const docker: DockerCommand = (args, { timeoutMs, signal }) => new Promise((reso
   });
 });
 
+async function dockerEngine(signal?: AbortSignal, runDocker: DockerCommand = docker) {
+  signal?.throwIfAborted();
+  const result = await runDocker(["info", "--format", "{{.OSType}}"], { timeoutMs: 10_000, signal });
+  signal?.throwIfAborted();
+  const output = result.output.trim();
+  const lines = output.split(/\r?\n/).map((line) => line.trim());
+  const responded = result.code === 0 && !result.timedOut;
+  const state = responded && lines.includes("linux") ? "ready" : responded && lines.includes("windows") ? "windows" :
+    output === missingDocker ? "missing" : "unavailable";
+  return { state, reason: result.timedOut ? "Docker did not respond." : output } as const;
+}
+
 export async function requireDockerChecks(signal?: AbortSignal): Promise<void> {
-  signal?.throwIfAborted();
-  const result = await docker(["info", "--format", "{{.OSType}}"], { timeoutMs: 10_000, signal });
-  signal?.throwIfAborted();
-  if (result.code === 0 && !result.timedOut && result.output.trim().split(/\r?\n/).includes("linux")) return;
-  const reason = result.timedOut ? "Docker did not respond." : result.output.trim();
-  throw new Error(`${DOCKER_CHECK_ERROR} Start Docker with Linux containers. ${reason}`.trim());
+  const { state, reason } = await dockerEngine(signal);
+  if (state !== "ready") throw new Error(`${DOCKER_CHECK_ERROR} Start Docker with Linux containers. ${reason}`.trim());
+}
+
+export async function dockerReadiness(runDocker: DockerCommand = docker) {
+  const { state } = await dockerEngine(undefined, runDocker);
+  if (state !== "unavailable") return { state, canStartDesktop: false };
+  const desktop = await runDocker(["desktop", "version"], { timeoutMs: 4_000 });
+  return { state, canStartDesktop: desktop.code === 0 && !desktop.timedOut };
+}
+
+export async function startDockerDesktop(runDocker: DockerCommand = docker): Promise<boolean> {
+  const result = await runDocker(["desktop", "start", "--detach"], { timeoutMs: 12_000 });
+  return result.code === 0 && !result.timedOut;
 }
 
 function inside(parent: string, child: string): boolean {
@@ -81,8 +108,33 @@ function bindMount(path: string): string {
   return `type=bind,${/[,"]/.test(field) ? `"${field.replaceAll('"', '""')}"` : field},target=${workspace}`;
 }
 
+export class DockerCleanupError extends Error {
+  constructor(readonly container: string, reason: string) {
+    super(`${DOCKER_CHECK_ERROR} Could not remove Docker container ${container}. ${reason}`.trim());
+  }
+}
+
+export async function removeCheckContainer(name: string, runDocker: DockerCommand = docker): Promise<void> {
+  if (!/^shipyard-check-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(name)) {
+    throw new Error(`${DOCKER_CHECK_ERROR} Invalid name for a saved test container.`);
+  }
+  const args = ["container", "rm", "--force", "--volumes", name];
+  let reason = "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) await wait(200);
+    try {
+      const cleanup = await runDocker(args, { timeoutMs: 10_000 });
+      if (!cleanup.timedOut && (cleanup.code === 0 || /No such container/i.test(cleanup.output))) return;
+      reason = cleanup.timedOut ? "Docker did not respond in time." : cleanup.output.trim();
+    } catch (error) {
+      reason = error instanceof Error ? error.message : String(error);
+    }
+  }
+  throw new DockerCleanupError(name, reason);
+}
+
 export async function dockerProjectCheck(command: string, cwd: string, options: DockerChecks, timeoutMs = 10 * 60_000,
-  signal?: AbortSignal, runDocker: DockerCommand = docker): Promise<ExecResult> {
+  signal?: AbortSignal, runDocker: DockerCommand = docker, observer?: DockerCheckObserver): Promise<ExecResult> {
   const started = Date.now();
   let timedOut = false;
   const result = (code: number, output: string): ExecResult => ({ command, code, output, durationMs: Date.now() - started, timedOut });
@@ -111,25 +163,35 @@ export async function dockerProjectCheck(command: string, cwd: string, options: 
       const verdict = checkCommand(step, {});
       if (verdict.blocked) throw new Error(verdict.reason);
     }
+    observer?.progress?.("snapshot");
     temporary = await mkdtemp(join(tmpdir(), "shipyard-docker-"));
     const snapshot = join(temporary, "checkout");
     await mkdir(snapshot);
     await copyCheckout(cwd, snapshot, check, signal);
-    const image = await invoke(["image", "inspect", options.image]);
-    if (image.code !== 0) {
+    observer?.progress?.("image");
+    const inspectImage = ["image", "inspect", "--format", "{{.Id}}", options.image];
+    let image = await invoke(inspectImage);
+    if (image.code !== 0 && /\bno such (?:image|object)\b/i.test(image.output)) {
+      observer?.progress?.("pull");
       const pull = await invoke(["pull", options.image]);
       if (pull.code !== 0) throw new Error(`Could not load Linux Docker image ${options.image}. ${pull.output.trim()}`);
+      image = await invoke(inspectImage);
     }
+    if (image.code !== 0) throw new Error(`Could not inspect Docker image ${options.image}. ${image.output.trim()}`);
+    const imageId = image.output.trim().split(/\r?\n/).find((line) => /^sha256:[\da-f]{64}$/.test(line));
+    if (!imageId) throw new Error(`Docker did not return an image ID for ${options.image}.`);
 
     const run = async (script: string, network: "bridge" | "none") => {
       const name = `shipyard-check-${randomUUID()}`;
       const user = `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`;
+      observer?.progress?.(network === "bridge" ? "setup" : "test");
+      observer?.container?.(name);
       try {
         // Let create report completion before removing by name, even if a stop arrives during creation.
         const create = await invoke(["container", "create", "--pull=never", "--name", name, "--network", network,
           "--init", "--user", user, "--cap-drop=ALL", "--security-opt=no-new-privileges", "--shm-size=256m",
           "--mount", bindMount(snapshot), "--workdir", workspace, "--env", "HOME=/tmp", "--env", "CI=1", "--env", "NO_COLOR=1",
-          "--entrypoint", "/bin/sh", options.image, "-c", script], { cancel: false, limit: 15_000 });
+          "--entrypoint", "/bin/sh", imageId, "-c", script], { cancel: false, limit: 15_000 });
         if (create.code !== 0) throw new Error(`Could not create the Docker check container. ${create.output.trim()}`);
         const execution = await invoke(["container", "start", "--attach", name]);
         const inspect = await invoke(["container", "inspect", "--format", "{{json .State}}", name]);
@@ -140,10 +202,10 @@ export async function dockerProjectCheck(command: string, cwd: string, options: 
         }
         return { code: state.ExitCode!, output: execution.output };
       } finally {
-        const cleanup = await runDocker(["container", "rm", "--force", "--volumes", name], { timeoutMs: 15_000 });
-        if (cleanup.code !== 0 && !/No such container/i.test(cleanup.output)) {
-          throw new Error(`Could not remove Docker container ${name}. ${cleanup.output.trim()}`);
-        }
+        // Cleanup has its own deadline and still runs after the check is cancelled.
+        observer?.progress?.("cleanup");
+        await removeCheckContainer(name, runDocker);
+        observer?.container?.(undefined);
       }
     };
 
@@ -154,9 +216,7 @@ export async function dockerProjectCheck(command: string, cwd: string, options: 
     const output = await run(command, "none");
     return result(output.code, output.output);
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith("Could not remove Docker container")) {
-      throw new Error(`${DOCKER_CHECK_ERROR} ${error.message}`);
-    }
+    if (error instanceof DockerCleanupError) throw error;
     if (signal?.aborted) return result(130, "Docker project check cancelled.");
     if (timedOut) return result(124, error instanceof Error ? error.message : "Docker project check timed out.");
     const reason = error instanceof Error ? error.message : String(error);
