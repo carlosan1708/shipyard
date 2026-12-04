@@ -18,6 +18,11 @@ const missingDocker = "Docker CLI was not found. Install and start Docker with L
 export type DockerCommand = (args: string[], options: { timeoutMs: number; signal?: AbortSignal }) =>
   Promise<{ code: number; output: string; timedOut: boolean }>;
 
+export interface DockerCheckObserver {
+  container?: (name: string | undefined) => void;
+  progress?: (phase: "snapshot" | "image" | "pull" | "setup" | "test" | "cleanup") => void;
+}
+
 const docker: DockerCommand = (args, { timeoutMs, signal }) => new Promise((resolve) => {
   const child = spawn("docker", args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
@@ -129,7 +134,7 @@ export async function removeCheckContainer(name: string, runDocker: DockerComman
 }
 
 export async function dockerProjectCheck(command: string, cwd: string, options: DockerChecks, timeoutMs = 10 * 60_000,
-  signal?: AbortSignal, runDocker: DockerCommand = docker): Promise<ExecResult> {
+  signal?: AbortSignal, runDocker: DockerCommand = docker, observer?: DockerCheckObserver): Promise<ExecResult> {
   const started = Date.now();
   let timedOut = false;
   const result = (code: number, output: string): ExecResult => ({ command, code, output, durationMs: Date.now() - started, timedOut });
@@ -158,13 +163,16 @@ export async function dockerProjectCheck(command: string, cwd: string, options: 
       const verdict = checkCommand(step, {});
       if (verdict.blocked) throw new Error(verdict.reason);
     }
+    observer?.progress?.("snapshot");
     temporary = await mkdtemp(join(tmpdir(), "shipyard-docker-"));
     const snapshot = join(temporary, "checkout");
     await mkdir(snapshot);
     await copyCheckout(cwd, snapshot, check, signal);
+    observer?.progress?.("image");
     const inspectImage = ["image", "inspect", "--format", "{{.Id}}", options.image];
     let image = await invoke(inspectImage);
     if (image.code !== 0 && /\bno such (?:image|object)\b/i.test(image.output)) {
+      observer?.progress?.("pull");
       const pull = await invoke(["pull", options.image]);
       if (pull.code !== 0) throw new Error(`Could not load Linux Docker image ${options.image}. ${pull.output.trim()}`);
       image = await invoke(inspectImage);
@@ -176,6 +184,8 @@ export async function dockerProjectCheck(command: string, cwd: string, options: 
     const run = async (script: string, network: "bridge" | "none") => {
       const name = `shipyard-check-${randomUUID()}`;
       const user = `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`;
+      observer?.progress?.(network === "bridge" ? "setup" : "test");
+      observer?.container?.(name);
       try {
         // Let create report completion before removing by name, even if a stop arrives during creation.
         const create = await invoke(["container", "create", "--pull=never", "--name", name, "--network", network,
@@ -193,7 +203,9 @@ export async function dockerProjectCheck(command: string, cwd: string, options: 
         return { code: state.ExitCode!, output: execution.output };
       } finally {
         // Cleanup has its own deadline and still runs after the check is cancelled.
+        observer?.progress?.("cleanup");
         await removeCheckContainer(name, runDocker);
+        observer?.container?.(undefined);
       }
     };
 

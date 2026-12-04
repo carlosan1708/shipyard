@@ -96,6 +96,61 @@ test("guides a local commit toward deployment without starting another revision"
   }
 });
 
+test("a main-branch request in a new chat offers a commit-bound deployment review", async ({ page }, info) => {
+  const workspace = info.outputPath("workspace");
+  await mkdir(workspace, { recursive: true });
+  const config = parseConfig({ runsDir: "runs", targets: { sample: { path: workspace, test: "npm test" } } }, workspace);
+  const manager = new RunManager({ config, roles: loadRoles(), runner: new DemoRunner() });
+  const server = await startUiServer({ manager, config, demo: true });
+  const source = { target: "sample", repository, branch: "main", head };
+  const review = { provider: "cloud-run", workflow: "deploy.yml", workflowId: 42, environment: "production", repository, head, branch: "main", token } as const;
+  const run: RunRecord = {
+    id: "main-deployment", kind: "deployment", target: source.target, request: "Deploy sample to Cloud Run", tags: [], status: "running",
+    createdAt: new Date().toISOString(), repo: workspace, worktree: "", branch: source.branch, baseSha: source.head, stages: [],
+    totals: { costUsd: null, durationMs: 0, turns: 0, attempts: 0, reviewWaitMs: 0 },
+    deployment: { provider: "cloud-run", branchSource: source, phase: "approval", workflowReview: review },
+  };
+  const calls: unknown[] = [];
+  try {
+    await page.route("**/api/chat", (route) => route.fulfill({ json: {
+      text: `Revisa el despliegue.\n\n${source.target} · main · ${head.slice(0, 12)}`, options: [],
+      runAnswer: { branchDeployment: { source, providers: ["cloud-run"], spanish: true } },
+    } }));
+    await page.route("**/api/deployments/branch", (route) => {
+      calls.push(route.request().postDataJSON());
+      manager.store.save(run);
+      return route.fulfill({ status: 202, json: { run } });
+    });
+    await page.route(`**/api/runs/${run.id}/deployment`, (route) => {
+      calls.push(route.request().postDataJSON());
+      return route.fulfill({ json: { run: { ...run, deployment: { ...run.deployment, phase: "publishing",
+        workflowRun: { id: 101, status: "queued", url: `${repository}/actions/runs/101` },
+      } } } });
+    });
+    await page.goto(server.url);
+    const composer = page.getByRole("textbox", { name: "Message" });
+    const conversation = page.getByRole("log", { name: "Conversation" });
+    await composer.fill("despliega main en Cloud Run");
+    await composer.press("Enter");
+    const startReview = conversation.getByRole("button", { name: "Revisar despliegue a Cloud Run", exact: true });
+    await expect(startReview).toBeVisible();
+    expect(calls).toEqual([]);
+    await startReview.click();
+    const approval = conversation.getByRole("article", { name: "Deployment approval" });
+    await expect(approval.getByTitle(head)).toHaveText(head.slice(0, 12));
+    await expect(approval).toContainText("production");
+    expect(calls).toEqual([{ source, provider: "cloud-run" }]);
+    await approval.getByRole("button", { name: "Approve and deploy", exact: true }).click();
+    await expect(approval).toBeHidden();
+    const update = conversation.getByRole("region", { name: "Run update" });
+    await expect(update.getByRole("heading", { name: "Deployment queued" })).toBeVisible();
+    await expect(update.getByRole("link", { name: "View GitHub Actions progress" })).toHaveAttribute("href", `${repository}/actions/runs/101`);
+    expect(calls).toEqual([{ source, provider: "cloud-run" }, { action: "deploy", token, confirm: true }]);
+  } finally {
+    await Promise.all([manager.shutdown(), server.close()]);
+  }
+});
+
 for (const { name, deployment, destination, identity } of scenarios) {
   test(`reviews ${name} deployment in chat before sending the bound approval`, async ({ page }, info) => {
     test.skip(process.env.SHIPYARD_RECORD_DEMO === "1", "The recording follows the feature workflow.");

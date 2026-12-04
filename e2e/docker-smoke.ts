@@ -1,5 +1,6 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,6 +35,81 @@ const test = base.extend<{ fixture: { repo: string; workspace: string } }>({
 
 test.beforeAll(async () => {
   await requireDockerChecks();
+});
+
+test("reopening Shipyard after a crash resumes the real Docker check without another agent turn", async ({ page, fixture: { repo, workspace } }) => {
+  const marker = `shipyard-crash-${randomUUID()}`;
+  const title = "Recover an interrupted Docker check";
+  const calls = join(workspace, "agent-calls.txt");
+  const script = `
+    import { appendFile, writeFile } from 'node:fs/promises';
+    import { join } from 'node:path';
+    import { parseConfig } from ${JSON.stringify(new URL("../src/config.ts", import.meta.url).href)};
+    import { loadRoles } from ${JSON.stringify(new URL("../src/roles.ts", import.meta.url).href)};
+    import { RunManager } from ${JSON.stringify(new URL("../src/ui/manager.ts", import.meta.url).href)};
+    import { startUiServer } from ${JSON.stringify(new URL("../src/ui/server.ts", import.meta.url).href)};
+    const config = parseConfig(${JSON.stringify({ worktreeRoot: "worktrees", runsDir: "runs", targets: { sample: {
+      path: repo, test: `node interrupted-check.cjs ${marker}`, checksDocker: { image },
+    } } })}, ${JSON.stringify(workspace)});
+    const runner = { async run({ cwd }) {
+      await appendFile(${JSON.stringify(calls)}, 'called\\n');
+      await writeFile(join(cwd, 'interrupted-check.cjs'), "setTimeout(() => console.log('verified after reopening'), 9000);\\n");
+      return { ok: true, costUsd: 0, turns: 1, durationMs: 0, summary: 'Added a project check.' };
+    } };
+    const manager = new RunManager({ config, roles: loadRoles(), runner, codexRunner: runner });
+    const server = await startUiServer({ manager, config, demo: true });
+    process.on('message', async () => { await Promise.all([manager.shutdown(), server.close()]); process.disconnect(); });
+    process.send(server.url);
+  `;
+  const workers: Array<{ child: ReturnType<typeof spawn>; exited: Promise<unknown> }> = [];
+  async function openWorker() {
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { stdio: ["ignore", "ignore", "inherit", "ipc"], windowsHide: true });
+    const exited = once(child, "exit");
+    workers.push({ child, exited });
+    const url = await Promise.race([once(child, "message", { signal: AbortSignal.timeout(15_000) }).then(([value]) => String(value)),
+      exited.then(([code]) => { throw new Error(`Shipyard exited before starting its test server (${code})`); })]);
+    return { child, exited, url };
+  }
+  try {
+    const first = await openWorker();
+    await page.goto(first.url);
+    const started = await page.request.post(new URL("/api/runs", first.url).href, { data: {
+      target: "sample", kind: "feature", provider: "codex", request: title, crew: [], checkpoints: ["implement"],
+    } });
+    expect(started.status()).toBe(201);
+    const { id } = await started.json() as { id: string };
+    await page.getByRole("list", { name: "Run history" }).getByRole("button", { name: new RegExp(title) }).click();
+    await expect.poll(() => testContainers(marker), { timeout: 15_000 }).toHaveLength(1);
+    const update = page.getByRole("region", { name: "Run update" });
+    await expect(update.getByRole("heading", { name: "Running tests in Docker" })).toBeVisible();
+    await expect(update.getByText(/\d+s elapsed/)).toBeVisible();
+    const [interruptedContainer] = await testContainers(marker, true);
+    first.child.kill("SIGKILL");
+    await first.exited;
+
+    const reopened = await openWorker();
+    await page.goto(`${reopened.url}#run/${id}`);
+    await expect(update.getByRole("heading", { name: "Run interrupted", exact: true })).toBeVisible();
+    await expect(update).toContainText("Shipyard will recheck the saved edits");
+    await update.getByRole("button", { name: "Resume run", exact: true }).click();
+    await page.getByRole("region", { name: "Run action" }).getByRole("button", { name: "Resume run", exact: true }).click();
+    await expect.poll(() => testContainers(marker, true)).not.toContain(interruptedContainer);
+    const approval = page.getByRole("article", { name: "Approval", exact: true }).getByRole("button", { name: "Approve", exact: true });
+    await expect(approval).toBeVisible({ timeout: 25_000 });
+    await approval.click();
+    await expect(update.getByRole("heading", { name: "Run complete", exact: true })).toBeVisible({ timeout: 25_000 });
+    await expect(update).toContainText("1 of 1 recorded checks passed. Ran in Docker.");
+    expect(await readFile(calls, "utf8")).toBe("called\n");
+    expect(await testContainers(marker, true)).toEqual([]);
+    expect(interruptedContainer).toBeTruthy();
+  } finally {
+    for (const { child, exited } of workers.reverse()) {
+      if (child.connected) child.send("shutdown");
+      await exited;
+    }
+    const leftover = await testContainers(marker, true);
+    if (leftover.length) await execute("docker", ["container", "rm", "--force", "--volumes", ...leftover], { timeout: 15_000 });
+  }
 });
 
 test("Docker sees a test fail and then pass before it is committed", async ({ fixture: { repo } }) => {
@@ -351,6 +427,7 @@ test("a failed Docker check can verify saved edits and finish the same run witho
     const continueRun = update.getByRole("button", { name: "Continue run", exact: true });
     await expect(recheck).toBeVisible();
     await expect(update).toContainText("The previous Docker check failed (exit code 23).");
+    await expect(update).toContainText("saved Docker edit failed");
     const edited = join(failed!.worktree, checkFile);
     await recheck.click();
     const checkSavedEdits = action.getByRole("button", { name: "Check saved edits", exact: true });
@@ -440,7 +517,7 @@ for (const provider of ["claude", "codex"] as const) {
       await expect(update.getByRole("heading", { name: "Docker needs attention", exact: true })).toBeVisible();
       await expect(update).toContainText("Start Docker with Linux containers");
       restoreContext();
-      await update.getByRole("button", { name: "Resume run", exact: true }).click();
+      await update.getByRole("button", { name: "Check Docker and resume", exact: true }).click();
       await page.getByRole("region", { name: "Run action" }).getByRole("button", { name: "Resume run", exact: true }).click();
       await expect(update.getByRole("heading", { name: "Run complete", exact: true })).toBeVisible();
       await expect(update.getByRole("button", { name: "View changes", exact: true })).toBeVisible();

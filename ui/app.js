@@ -22,8 +22,8 @@ const roleLabel = (role) => ({ orchestrator: "Orchestrator", "ui-ux": "UI/UX spe
 const KIND_LABEL = { feature: "Feature", bug: "Bug fix", deps: "Dependency update" };
 const KIND_SHORT = { feature: "ship", bug: "fix", deps: "deps" };
 const DEPLOYMENT_PHASE_LABEL = { verifying: "Checking deployment", approval: "Awaiting approval", publishing: "Publishing", published: "Published", failed: "Deployment failed", cancelled: "Cancelled" };
-const DEPLOYMENT_PROVIDERS = { firebase: "Firebase Hosting", aws: "AWS", azure: "Azure" };
-const DEPLOYMENT_ACTIONS = { "firebase-release": "firebase", "aws-release": "aws", "azure-release": "azure" };
+const DEPLOYMENT_PROVIDERS = { firebase: "Firebase Hosting", aws: "AWS", azure: "Azure", "cloud-run": "Cloud Run" };
+const DEPLOYMENT_ACTIONS = { "firebase-release": "firebase", "aws-release": "aws", "azure-release": "azure", "cloud-run-release": "cloud-run" };
 const deploymentPending = new Set();
 
 /** The triage gate expects the project test command to fail. */
@@ -593,8 +593,13 @@ async function loadEvents(runId) {
   }
 }
 
-const isRunActivity = (event) => ["tool", "text", "gate_start", "attempt_start"].includes(event.type);
+const DOCKER_PHASE_LABEL = Object.freeze({ snapshot: "Preparing the checkout for Docker", image: "Checking the Docker image",
+  pull: "Downloading the Docker image", setup: "Installing dependencies in Docker", test: "Running tests in Docker", cleanup: "Cleaning up the Docker container" });
+const isRunActivity = (event) => ["tool", "text", "gate_start", "attempt_start", "gate_resume", "docker_progress", "docker_result"].includes(event.type);
 function runActivityLabel(event) {
+  if (event.type === "docker_progress") return DOCKER_PHASE_LABEL[event.phase] ?? "Running a Docker check";
+  if (event.type === "docker_result") return `Docker check ${event.outcome}`;
+  if (event.type === "gate_resume") return "Resuming the check on the saved edits";
   if (event.type === "gate_start") return `Running check${event.runner === "docker" ? " in Docker" : ""} · ${event.command}`;
   if (event.type === "attempt_start") return `Starting ${event.stage} · attempt ${event.attempt}`;
   if (event.type === "text") return "Agent update";
@@ -1358,24 +1363,41 @@ function runSummary(run, result) {
     return { heading: "Waiting for your input", next, action: { label, decisionId: item.id } };
   }
   if (run.deployment) {
-    const { phase, review, workflowReview } = run.deployment;
+    const { phase, review, workflowReview, workflowRun } = run.deployment;
     if (phase === "approval") return {
       heading: "Deployment needs approval", next: "Review the destination and commit before deploying.",
       action: review || workflowReview ? { label: "Review deployment", decisionId: deploymentDecisionId(run.id) } : undefined,
     };
-    if (status === "interrupted") return { heading: "Deployment interrupted", next: "Check the deployment details before trying again." };
+    const reviewBranch = run.deployment.branchSource && !run.deployment.dispatchStarted ?
+      { label: "Review the current branch", reviewBranch: true } : undefined;
+    if (status === "interrupted") return { heading: "Deployment interrupted",
+      next: reviewBranch ? "Verify the current commit before starting another review." : "Check the deployment details before trying again.", action: reviewBranch };
     if (phase === "published") {
       const href = run.firebaseRelease?.url ?? run.deployment.workflowRun?.url;
       const action = /^https:\/\//i.test(href ?? "") ? { label: run.firebaseRelease ? "Open live site" : "View deployment on GitHub", href } : undefined;
-      return { heading: "Deployment complete", next: "The reviewed deployment finished successfully.", action };
+      return workflowReview ? { heading: "Deployment workflow passed", next: "GitHub confirmed the workflow result. Open it to review the rollout.", action } :
+        { heading: "Deployment complete", next: "The reviewed deployment finished successfully.", action };
     }
-    if (phase === "failed" || phase === "cancelled") return { heading: DEPLOYMENT_PHASE_LABEL[phase], next: "Open Run details for the outcome." };
+    if (phase === "publishing" && /^https:\/\/github\.com\//i.test(workflowRun?.url ?? "")) return {
+      heading: workflowRun.status === "queued" ? "Deployment queued" : "Deployment workflow running",
+      description: `${DEPLOYMENT_PROVIDERS[run.deployment.provider]} · ${workflowReview?.environment ?? "GitHub Actions"}`,
+      action: { label: "View GitHub Actions progress", href: workflowRun.url },
+    };
+    if (phase === "failed" || phase === "cancelled") return { heading: DEPLOYMENT_PHASE_LABEL[phase],
+      description: run.error?.slice(0, 320), action: reviewBranch ?? (/^https:\/\/github\.com\//i.test(workflowRun?.url ?? "")
+        ? { label: "View GitHub Actions run", href: workflowRun.url } : undefined) };
     return { heading: DEPLOYMENT_PHASE_LABEL[phase] ?? "Deployment in progress", next: "Shipyard will ask in chat if it needs your input." };
   }
-  if (status === "starting" || status === "running") return {
-    heading: status === "starting" ? "Starting the run" : "Run in progress",
-    next: "Shipyard will ask here if the crew needs your input.",
-  };
+  if (status === "starting" || status === "running") {
+    if (state.stopping.has(run.id)) return { heading: "Stopping the run", next: "Shipyard is keeping the saved worktree." };
+    const activity = state.lastActivity.get(run.id) ?? state.events.get(run.id)?.findLast(isRunActivity);
+    if (activity?.type === "docker_progress" && !state.stopping.has(run.id)) return {
+      heading: runActivityLabel(activity), description: `${stageLabel(activity.stage)} · ${activity.command}`,
+      elapsedSince: activity.startedAt,
+    };
+    return { heading: status === "starting" ? "Starting the run" : "Run in progress",
+      next: "Shipyard will ask here if the crew needs your input." };
+  }
 
   const saved = result.handoff?.uncommittedCount;
   const committed = result.handoff?.fileCount;
@@ -1414,13 +1436,17 @@ function runSummary(run, result) {
     return offer("Continue run", "Continue this run", "The saved edits passed their checks. You can continue.");
   }
   if (result.canResumeProjectCheck || !run.cleanedUp && ["stopped", "interrupted"].includes(status)) {
+    if (run.stages.at(-1)?.pendingDockerCheck) return {
+      ...offer("Resume run", "Resume run", "Shipyard will recheck the saved edits and continue the run."),
+      ...(status === "error" ? { heading: "Docker needs attention", description: "Check that the Linux engine is available before resuming." } : {}),
+    };
     if (run.dockerCleanup) return {
       ...offer("Resume run", "Resume run", "When Docker is available, resume to remove the container and continue."),
       heading: status === "error" ? "Docker needs attention" : summary.heading,
       description: "Docker couldn’t remove the test container.",
     };
     if (result.canResumeProjectCheck && run.error?.startsWith("Could not run the project check in Docker:")) {
-      return { ...offer("Resume run", "Resume run", "Resolve the Docker issue above, then resume this run."),
+      return { ...offer("Check Docker and resume", "Resume run", "Resolve the Docker issue above, then resume this run."),
         heading: "Docker needs attention", description: run.error.slice("Could not run the project check in Docker:".length).trim().slice(0, 320) };
     }
     return offer("Resume run", "Resume run", run.pausedAfter ?
@@ -1435,7 +1461,8 @@ function runSummary(run, result) {
     if (!failure) return recovery;
     if (failure.timedOut) return { ...recovery, description: "The previous Docker check timed out." };
     if (failure.expectFailure) return { ...recovery, description: "The previous Docker check didn’t reproduce the reported bug." };
-    return { ...recovery, description: `The previous Docker check failed (exit code ${failure.code}).` };
+    return { ...recovery, description: `The previous Docker check failed (exit code ${failure.code}).`,
+      diagnostic: checkFailureHint(failure), checkDetails: true };
   }
   if (result.canPrepareBranch) return offer("Review branch cleanup", "Review branch cleanup", "Review the branch before continuing.");
   const publishing = isDeployCommand(normalizeRunCommand(run.request ?? "")) || chat.messages.some((message) =>
@@ -1490,12 +1517,16 @@ function renderChatRunUpdate(run, summary) {
   region.replaceChildren(...(summary ? [
     h("h2", { text: summary.heading, tabindex: "-1" }),
     summary.description ? h("p", { text: summary.description }) : null,
+    summary.diagnostic ? h("p", { class: "chat-run-facts", text: summary.diagnostic }) : null,
     summary.change || summary.checks ? h("p", { class: "chat-run-facts", text: [summary.change, summary.checks].filter(Boolean).join(" ") }) : null,
-    h("p", { class: "chat-run-next", text: summary.next }),
+    summary.next ? h("p", { class: "chat-run-next", text: summary.next }) : null,
+    summary.elapsedSince ? h("p", { class: "chat-run-facts", "data-check-started": summary.elapsedSince,
+      text: checkElapsed(summary.elapsedSince) }) : null,
     action?.href ? h("a", { class: "btn btn-primary btn-sm", href: action.href, target: "_blank", rel: "noopener noreferrer", text: action.label }) :
       action && !action.decisionId ? chatButton(action.label, () => useRunUpdateAction(run, action),
         { class: "btn btn-primary btn-sm" }) : null,
     summary.reviewFeedback ? chatButton("Fix review findings", () => openFeedback(run, summary.reviewFeedback)) : null,
+    summary.checkDetails ? chatButton("View check details", () => openRunPanel(run, "checks")) : null,
   ].filter(Boolean) : []));
   if (focus) region.querySelector("h2")?.focus({ preventScroll: true });
   if (summary && following && region === region.parentElement.lastElementChild) region.scrollIntoView({ block: "nearest" });
@@ -1503,6 +1534,10 @@ function renderChatRunUpdate(run, summary) {
 
 async function useRunUpdateAction(run, action) {
   if (run.id !== chat.runId) return;
+  if (action.reviewBranch) {
+    void askChat(run.deployment.branchSource.branch === "main" ? "Deploy main" : "Deploy the default branch", run.id);
+    return;
+  }
   if (action.retryResult) {
     if (state.results.get(run.id)?.error) {
       loadResult(run.id);
@@ -1649,6 +1684,13 @@ function renderRegression(run, { status, reason, evidence, patch, patchTruncated
   );
 }
 
+function checkFailureHint(failure) {
+  const lines = failure?.outputTail?.split("\n").map((line) => line.trim()).filter(Boolean) ?? [];
+  const hint = lines.find((line) => /^(?:AssertionError|(?:[\w]+)?Error:|fatal:)/i.test(line)) ??
+    lines.find((line) => /^(?:not ok\s|FAIL\b)|\b(?:failed|not found|could not)\b/i.test(line) && !line.startsWith("#"));
+  return hint?.slice(0, 280);
+}
+
 function recoveryHandoff(run, result, checking) {
   if (result.budgetPause) {
     const pause = result.budgetPause;
@@ -1667,8 +1709,7 @@ function recoveryHandoff(run, result, checking) {
   const recentFailure = result.savedEditsCheck === "failed" ? run.verification?.checks.find((gate) => !gateOk(gate)) : undefined;
   const failure = recentFailure ?? attempt?.gates.find((gate) => !gateOk(gate)) ??
     (autoRepair && stage.attempts.find((entry) => entry.attempt === autoRepair.afterAttempt)?.gates.find((gate) => !gateOk(gate)));
-  const hint = failure?.outputTail?.split("\n").map((line) => line.trim())
-    .find((line) => /^(?:AssertionError|(?:[\w]+)?Error:|fatal:)/i.test(line));
+  const hint = checkFailureHint(failure);
   const source = state.runs.get(run.followUp?.runId);
   const saved = result.handoff?.uncommittedCount;
   const olderDashboard = !state.acceptsAttachments && saved && failure && !result.recheckStage;
@@ -1677,7 +1718,7 @@ function recoveryHandoff(run, result, checking) {
       result.canPrepareBranch ? "This revision needs a Git change" : autoRepair ? "The repair couldn’t finish" : recentFailure ? "A check still needs a fix" : "The run paused after a failure" }),
     !checking && !ready && (failure || run.error) ? h("p", { class: "recovery-reason" },
       failure ? h("strong", { text: `${failure.command} ${failure.timedOut ? "timed out" : "failed"}` }) : null,
-      run.error || hint ? h("span", { text: run.error || hint.slice(0, 280) }) : null) : null,
+      run.error || hint ? h("span", { text: run.error || hint }) : null) : null,
     h("p", { role: "status", text: checking ? "Shipyard is running the checks. No action is needed right now." :
       result.loading ? "Loading your available actions…" : ready ? `You can review the edits or continue. Continuing commits them after a final check and resumes any remaining stages with ${providerLabel(run.provider)}.` :
       result.canPrepareBranch ? "Review a new branch name and combine the existing commits. Shipyard will verify the project before creating the branch." :
@@ -3311,6 +3352,11 @@ function normalizeRunCommand(text) {
     .replace(/[?.!]+$/, "").replace(/\s+please$/, "").replace(/\s+/g, " ");
 }
 
+function isLocalStartCommand(phrase) {
+  const spanish = phrase.normalize("NFD").replace(/\p{M}/gu, "").replace(/\s*,\s*/g, " ");
+  return /^(?:correlo|ejecutalo|levantalo|arrancalo|(?:corre|ejecuta|levanta|arranca) (?:la app|la aplicacion|el proyecto|esta version|esto)) (?:(?:en |de forma )?local|localmente)(?: para (?:ver|probar)(?:lo| (?:el resultado|los cambios|la app|la aplicacion)))?$/.test(spanish);
+}
+
 function isDeployCommand(phrase) {
   return /^(?:start deployment|(?:(?:commit|push) (?:the )?(?:(?:changes|updates|this (?:run|revision)|it),? )?(?:and (?:then )?|then ))?(?:re)?deploy(?: (?:it|this(?: run| revision)?|the (?:site|portfolio|app)))?(?: now)?)$/.test(phrase);
 }
@@ -3386,9 +3432,10 @@ function submitRunCommand(text) {
   if (!run || !text || chat.files.length) return false;
   const brief = /^(?:request code changes|revise this run|start a revision)\s*:\s*(\S[\s\S]*)$/i.exec(text)?.[1];
   const phrase = normalizeRunCommand(text);
+  const startLocally = isLocalStartCommand(phrase) || /^(?:run it locally|run the app locally)$/.test(phrase);
   const result = run.finishedAt && !run.deployment && completionLabel(run) ? finishedResult(run.id) : undefined;
   const choices = runCommands(run, result);
-  const id = brief ? "revise" : isDeployCommand(phrase) ? "deploy" : runCommandAliases.get(phrase) ??
+  const id = brief ? "revise" : isDeployCommand(phrase) ? "deploy" : startLocally ? "local-app" : runCommandAliases.get(phrase) ??
     choices.find(({ label }) => normalizeRunCommand(label) === phrase)?.id;
   if (!id) return false;
   if (id === "deployment-status") {
@@ -3404,8 +3451,9 @@ function submitRunCommand(text) {
       content: examples ? `Try one of these in chat: ${examples}. Open Commands to see the rest.` : "Ask about this run in chat." });
     return true;
   }
-  const action = choices.find((entry) => entry.id === id) ??
-    (id === "local-app" ? choices.find((entry) => entry.id === "open-local-app") : undefined);
+  const action = startLocally ?
+    choices.find(({ id }) => id === "open-local-app") ?? choices.find(({ id }) => id === "preview") ?? choices.find(({ id }) => id === "local-app") :
+    choices.find((entry) => entry.id === id) ?? (id === "local-app" ? choices.find((entry) => entry.id === "open-local-app") : undefined);
   if (!action && result?.loading) {
     const chatId = chat.id;
     const loading = "Loading the run’s available actions…";
@@ -3439,7 +3487,7 @@ function submitRunCommand(text) {
     $("chat-status").textContent = "";
     appendChat({ role: "user", content: text, runId: run.id });
     const summary = runSummary(run, result);
-    appendChat({ role: "assistant", runId: run.id, content: `${summary.heading}. ${summary.next}` });
+    appendChat({ role: "assistant", runId: run.id, content: [`${summary.heading}.`, summary.next ?? summary.description].filter(Boolean).join(" ") });
     return true;
   }
   if (chat.runAction?.busy) {
@@ -3456,9 +3504,11 @@ function submitRunCommand(text) {
   } else if (id === "revise") {
     void openFeedback(run, brief);
   } else {
-    chat.runAction = { runId: run.id, id: action.id, label: action.label, hint: action.hint };
+    const draft = { runId: run.id, id: action.id, label: action.label, hint: action.hint };
+    chat.runAction = draft;
     renderRunAction();
     $("chat-run-action").scrollIntoView({ block: "nearest" });
+    if (startLocally) void confirmRunAction(draft);
   }
   return true;
 }
@@ -4346,6 +4396,32 @@ function runAnswerControls(runId, answer, question, ask, messageId) {
   return primary.length ? [h("div", { class: "actions" }, primary), secondary] : secondary;
 }
 
+function branchDeploymentControls({ source, providers, spanish }) {
+  return h("div", { class: "actions" }, providers.filter((provider) => provider !== "firebase" && Object.hasOwn(DEPLOYMENT_PROVIDERS, provider)).map((provider) =>
+    chatButton(`${spanish ? "Revisar despliegue a" : "Review deployment to"} ${DEPLOYMENT_PROVIDERS[provider]}`,
+      () => startBranchDeployment(source, provider), { class: "btn btn-primary btn-sm" })));
+}
+
+async function startBranchDeployment(source, provider) {
+  const key = `${source.target}/${source.branch}/${provider}`;
+  if (deploymentPending.has(key)) return;
+  const originChat = chat.id;
+  deploymentPending.add(key);
+  try {
+    const { run } = await api("/api/deployments/branch", { method: "POST", body: { source, provider } });
+    state.runs.set(run.id, run);
+    if (chat.id !== originChat) return toast("Deployment review is available in Runs.");
+    setRunContext(run.id);
+    appendChat({ role: "assistant", runId: run.id, runTitle: run.request, content: "Deployment review started." });
+    renderChatControls();
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    deploymentPending.delete(key);
+    schedule("runs", "detail", "meta", "inbox");
+  }
+}
+
 async function updateDeploymentRun(runId, action, provider, review) {
   if (deploymentPending.has(runId)) return;
   const originChat = chat.id;
@@ -4475,11 +4551,16 @@ function unauthorized(sessionChanged = false) {
 
 function tick() {
   for (const el of document.querySelectorAll("[data-time]")) el.textContent = ago(el.dataset.time);
+  for (const el of document.querySelectorAll("[data-check-started]")) el.textContent = checkElapsed(el.dataset.checkStarted);
   const run = state.selected && state.runs.get(state.selected);
   if (run && state.active.has(run.id)) {
     const el = $("elapsed");
     if (el) el.textContent = workingTime(run);
   }
+}
+
+function checkElapsed(started) {
+  return `${secs(Math.max(0, Date.now() - Date.parse(started)))} elapsed`;
 }
 
 async function refreshRegressionHead() {
@@ -4984,7 +5065,8 @@ function renderChatMessage(message, launched) {
       web ? h("p", { class: "chat-sources", text: webLabel }) : null,
     cards && launched ? details(`chat:${id}:options`, cards.childElementCount === 1 ? "Run proposal" : "Run proposals", cards, false, "chat-past-options") : cards,
     repoActions?.length ? chatRepoActions(repoActions) : null,
-    answer && runId ? runAnswerControls(runId, answer, question, (text) => askChat(text, runId), id) : null,
+    answer?.branchDeployment ? branchDeploymentControls(answer.branchDeployment) :
+      answer && runId ? runAnswerControls(runId, answer, question, (text) => askChat(text, runId), id) : null,
     role === "assistant" && runId && (steer || revision && !launched) ? h("div", { class: "actions" },
       steer ? chatButton("Review instruction", () => {
         if (!state.active.has(runId)) return toast("This run is no longer active", true);

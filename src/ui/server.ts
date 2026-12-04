@@ -160,6 +160,11 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
         return json(res, 200, opts.manager.setArchivedRuns(body?.ids, body?.archived));
       }
 
+      if (req.method === "POST" && url.pathname === "/api/deployments/branch") {
+        const body = await readJson(req) as Record<string, unknown> | null;
+        return json(res, 202, await opts.manager.branchDeployment(body ?? {}));
+      }
+
       const runMatch = url.pathname.match(/^\/api\/runs\/([\w-]+)$/);
       if (req.method === "GET" && runMatch) {
         const run = opts.manager.store.get(runMatch[1]!);

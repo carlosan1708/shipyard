@@ -14,7 +14,8 @@ export type RunStatus = "running" | "passed" | "failed" | "error" | "stopped";
 
 export interface DeploymentRecord {
   provider: DeploymentProvider;
-  sourceRunId: string;
+  sourceRunId?: string;
+  branchSource?: import("./ui/workflow-deployment.ts").BranchDeploymentSource;
   pullRequest?: string;
   phase: "verifying" | "approval" | "publishing" | "published" | "failed" | "cancelled";
   review?: import("./ui/firebase-release.ts").FirebaseHostingReview;
@@ -124,6 +125,7 @@ export interface StageRecord {
   autoRepair?: { command: string; afterAttempt: number };
   status: "running" | "passed" | "failed" | "stopped";
   attempts: AttemptRecord[];
+  pendingDockerCheck?: { attempt: AttemptRecord; snapshot: string };
   commit?: string;
   finalized?: boolean;
 }

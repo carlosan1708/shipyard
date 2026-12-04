@@ -108,11 +108,35 @@ async function serviceIdentity(target: CloudRunTarget, account: string, signal: 
   return { serviceUid: service.metadata.uid, runtimeIdentity: spec.serviceAccountName };
 }
 
+async function revisionTraffic(target: CloudRunTarget & { revision: string }, account: string, signal: AbortSignal) {
+  const distribution = await gcloud(["run", "services", "describe", target.service, ...targetFlags(target, account),
+    "--format=json(status.traffic,status.latestReadyRevisionName)"], signal);
+  const status = readCloudJson<{ status?: { latestReadyRevisionName?: string; traffic?: {
+    percent?: number; revisionName?: string; latestRevision?: boolean;
+  }[] } }>(distribution)?.status;
+  if (!Array.isArray(status?.traffic)) return;
+  let total = 0;
+  let percentage = 0;
+  for (const entry of status.traffic) {
+    const share = entry.percent ?? 0;
+    const revision = entry.revisionName ?? (entry.latestRevision ? status.latestReadyRevisionName : undefined);
+    if (!Number.isInteger(share) || share < 0 || share > 100 || share > 0 && !revision) return;
+    total += share;
+    if (revision === target.revision) percentage += share;
+  }
+  return total === 100 ? percentage : undefined;
+}
+
 export class CloudRunReleases {
   private readonly reviews = new Map<string, { approvedUntil: number; plan: ReleaseReview }>();
   private readonly active = new Map<string, Promise<CloudRunRelease>>();
 
   constructor(private readonly signal: AbortSignal) {}
+
+  async traffic(release: CloudRunRelease) {
+    const target = parseTarget({ ...release });
+    return revisionTraffic({ ...target, revision: release.revision }, await activeAccount(this.signal), this.signal);
+  }
 
   async prepare(runId: string, head: string, input: Record<string, unknown>): Promise<ReleaseReview> {
     this.reviews.delete(runId);
@@ -165,13 +189,7 @@ export class CloudRunReleases {
         !revision.status?.conditions?.some((condition) => condition.type === "Ready" && condition.status === "True")) {
       throw new Error("Cloud Run has not confirmed the selected image as a ready revision. Check the revision in the Cloud Run console before retrying.");
     }
-    const distribution = await gcloud(["run", "services", "describe", plan.service, ...flags,
-      "--format=json(status.traffic,status.latestReadyRevisionName)"], this.signal);
-    const status = readCloudJson<{ status?: { latestReadyRevisionName?: string; traffic?: {
-      percent?: number; revisionName?: string; latestRevision?: boolean;
-    }[] } }>(distribution)?.status;
-    if (!Array.isArray(status?.traffic) || status.traffic.some((entry) => (entry.percent ?? 0) > 0 &&
-        (entry.revisionName ?? (entry.latestRevision ? status.latestReadyRevisionName : undefined)) === plan.revision)) {
+    if (await revisionTraffic(plan, plan.account, this.signal) !== 0) {
       throw new Error("Cloud Run did not confirm that the new revision receives zero traffic. Check the service in the Cloud Run console.");
     }
     const { project, region, service, image, head } = plan;

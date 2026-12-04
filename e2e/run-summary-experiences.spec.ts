@@ -431,6 +431,27 @@ test("a failed result load offers a retry without leaving the run or submitting 
   expect(submissions).toEqual([]);
 });
 
+test("an explicit request to run locally starts the selected preview and offers its link", async ({ scenario, page }) => {
+  const run = scenario.record("local-preview-command", "passed");
+  scenario.save(run);
+  await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({ json: {
+    canPreview: true, canRunLocally: true, handoff: { fileCount: 1, uncommittedCount: 0 },
+  } }));
+  const previewUrl = "http://127.0.0.1:51234/";
+  await page.route(`**/api/runs/${run.id}/preview`, (route) => route.fulfill({ json: { url: previewUrl } }));
+  const submissions = actionRequests(page);
+  await scenario.open(run.id);
+  const { update, composer } = openRunControls(page);
+  await expect(update.getByRole("button", { name: "Preview the changes" })).toBeVisible();
+  const prompt = "córrelo local";
+  await composer.fill(prompt);
+  await composer.press("Enter");
+  const action = page.getByRole("region", { name: "Run action" });
+  await expect(action.getByRole("link", { name: "Open local preview" })).toHaveAttribute("href", previewUrl);
+  await expect(page.getByRole("log", { name: "Conversation" }).getByText(prompt, { exact: true })).toBeVisible();
+  expect(submissions).toEqual([`/api/runs/${run.id}/preview`]);
+});
+
 test("an unchanged run explains no-op completion without urging the user to preview", async ({ scenario, page }) => {
   test.skip(process.env.SHIPYARD_RECORD_DEMO === "1", "The recording follows the feature workflow.");
   const unchanged = scenario.record("unchanged-run", "passed");

@@ -130,9 +130,9 @@ The **Run handoff** lists changes, specialist reports, recorded verification and
 
 Use **Ask about this run** for deployment, GitHub, checks, changed files, or next steps. From a completed run with a linked, merged PR, choose **Start deployment** or enter a follow-up such as “I merged the PR. Deploy to AWS.” Shipyard creates a separate deployment run and puts the approval in **Needs you**. If multiple providers are available, choose one in the dashboard. Open the deployment run to approve the release or view its outcome.
 
-### AWS and Azure deployments
+### AWS, Azure, and Cloud Run workflows
 
-Set the workflow filename and GitHub Actions environment under the repository’s entry in `shipyard.config.yaml`. The workflow and environment must exist on GitHub. You can configure either or both providers.
+Set the workflow filename and GitHub Actions environment under the repository’s entry in `shipyard.config.yaml`. The workflow and environment must exist on GitHub. To review a commit already on GitHub, select its repository in chat and enter **Deploy main**. Shipyard resolves the commit and offers the configured workflows for approval.
 
 ```yaml
 targets:
@@ -146,6 +146,9 @@ targets:
       azure:
         workflow: deploy-azure.yml
         environment: azure-production
+      cloud-run:
+        workflow: deploy-cloud-run.yml
+        environment: cloud-run-production
 ```
 
 The workflow must accept these inputs and guard every job against a moved branch. The deployment job uses the selected environment. Add the repository’s build, verification, and deployment steps to that workflow.

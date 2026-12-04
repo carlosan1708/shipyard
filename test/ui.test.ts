@@ -75,7 +75,12 @@ test("Shipyard chat uses the selected provider and validates suggestions without
     ] } };
   };
   const messages = [{ role: "user", content: "I want pagination." }, { role: "assistant", content: "Which repo?" }, { role: "user", content: "Use the selected repo." }];
-  const claude = new FakeRunner([respond]);
+  const claude = new FakeRunner([respond, (req) => {
+    const prompt = JSON.parse(req.prompt);
+    assert.deepEqual(prompt.targets.map(({ name }: { name: string }) => name), ["api"]);
+    assert.equal(prompt.run.request, "Add API pagination");
+    return { structured: { text: "The original request is API pagination.", options: [] } };
+  }]);
   const codex = new FakeRunner([respond]);
   const manager = new RunManager({ config, roles: loadRoles(), runner: claude, codexRunner: codex });
   const server = await startUiServer({ manager, config });
@@ -97,6 +102,16 @@ test("Shipyard chat uses the selected provider and validates suggestions without
     assert.equal(claude.calls.length, 1);
     assert.deepEqual(manager.activeRunIds(), []);
     assert.deepEqual(manager.store.list(), []);
+    const ended = new Date().toISOString();
+    const id = "completed-api-run";
+    manager.store.save({ id, target: "api", kind: "feature", status: "passed", request: "Add API pagination", tags: [],
+      createdAt: ended, finishedAt: ended, repo: dir, worktree: dir, branch: "shipyard/completed-api-run", baseSha: "a".repeat(40), stages: [],
+      totals: { durationMs: 0, attempts: 0, costUsd: 0, turns: 0, reviewWaitMs: 0 } });
+    assert.equal((await post({ messages, runId: id, target: "web", provider: "claude" })).status, 400);
+    assert.equal(claude.calls.length, 1);
+    const scoped = await post({ messages, runId: id, target: "api", provider: "claude" });
+    assert.equal(scoped.status, 200, scoped.body);
+    assert.equal(JSON.parse(scoped.body).text, "The original request is API pagination.");
   } finally {
     await Promise.all([manager.shutdown(), server.close()]);
     rmSync(dir, { recursive: true, force: true });
@@ -1915,6 +1930,42 @@ else if (endpoint.endsWith("/dispatches") && args.includes("POST")) {
     assert.equal(unconfigured.review, undefined);
     assert.match(unconfigured.details.join(" "), /Configure the Azure workflow/);
     target.deployments = { aws: { workflow: "aws.yml", environment: "aws-prod" }, azure: { workflow: "azure.yml", environment: "azure-prod" } };
+    const branchRequest = await request(server.port, "/api/chat", {
+      method: "POST", headers: { "x-shipyard-token": server.token }, body: {
+        target: "t0", messages: [{ role: "user", content: "haz deploy de lo que esté en main" }],
+      },
+    });
+    assert.equal(branchRequest.status, 200, branchRequest.body);
+    const branchAnswer = JSON.parse(branchRequest.body).runAnswer;
+    const branchSource = { target: "t0", repository, branch: "main", head };
+    assert.deepEqual(branchAnswer.branchDeployment.source, branchSource);
+    assert.deepEqual(branchAnswer.branchDeployment.providers, ["aws", "azure"]);
+    assert.equal((runner as FakeRunner).calls.length, 1, "looking up the branch does not call the agent");
+    const beginBranchReview = (source: object) => request(server.port, "/api/deployments/branch", {
+      method: "POST", headers: { "x-shipyard-token": server.token }, body: { source, provider: "aws" },
+    });
+    assert.equal((await beginBranchReview({ ...branchSource, repository: "https://github.com/octo/other-project" })).status, 400);
+    const branchStarted = await beginBranchReview(branchSource);
+    assert.equal(branchStarted.status, 202, branchStarted.body);
+    const branchId = JSON.parse(branchStarted.body).run.id as string;
+    const branchWaiting = (await manager.whenDone(branchId))!;
+    assert.equal(branchWaiting.deployment?.phase, "approval", branchWaiting.error ?? "");
+    assert.equal(branchWaiting.deployment.sourceRunId, undefined);
+    assert.equal(branchWaiting.deployment.workflowReview?.head, head);
+    const branchStatus = await request(server.port, "/api/chat", {
+      method: "POST", headers: { "x-shipyard-token": server.token }, body: {
+        runId: branchId, target: "t0", messages: [{ role: "user", content: "¿Ya lo publicaste?" }],
+      },
+    });
+    assert.equal(JSON.parse(branchStatus.body).runAnswer.heading, "Deployment awaits approval");
+    assert.equal(existsSync(calls), false);
+    writeFileSync(ref, "f".repeat(40));
+    assert.equal((await post(branchId, "deployment", { action: "deploy", confirm: true, token: branchWaiting.deployment.workflowReview?.token })).status, 200);
+    const staleBranch = await manager.whenDone(branchId);
+    assert.match(staleBranch?.error ?? "", /branch moved after review/);
+    assert.equal(existsSync(calls), false);
+    writeFileSync(ref, head);
+
     const generic = await question("I merged the PR. Deploy it now.");
     assert.equal(generic.review, undefined);
     assert.deepEqual(generic.actions.slice(0, 2).map(({ action }: { action: string }) => action), ["aws-release", "azure-release"]);
@@ -1984,6 +2035,7 @@ test("a Cloud Run release requires approval of the exact service and image befor
   const fake = tempDir("sy-gcloud-");
   const log = join(fake, "calls");
   const deployed = join(fake, "deployed");
+  const exposedRevision = join(fake, "live-revision");
   const originalPath = process.env.PATH;
   try {
     const run = await manager.whenDone(id);
@@ -2004,7 +2056,8 @@ const json = (value) => console.log(JSON.stringify(value));
 if (args[0] === "auth") console.log("operator@example.test");
 else if (args[0] === "config") console.log("(unset)");
 else if (command === "run services describe" && args.some((arg) => arg.includes("status.traffic"))) {
-  json({ status: { traffic: [{ revisionName: "portfolio-previous", percent: 100 }] } });
+  const current = ${JSON.stringify(exposedRevision)};
+  json({ status: { traffic: [{ revisionName: fs.existsSync(current) ? fs.readFileSync(current, "utf8") : "portfolio-previous", percent: 100 }] } });
 } else if (command === "run services describe") {
   json({ metadata: { uid: "service-id" }, spec: { template: { spec: { containers: [{}], serviceAccountName: "runtime@example.test" } } } });
 } else if (command === "run revisions list") {
@@ -2036,6 +2089,10 @@ else process.exitCode = 1;
     assert.equal((await post(approval)).status, 400);
     const reviewedAgain = JSON.parse((await post(target)).body).review;
     assert.equal((await post({ ...approval, token: reviewedAgain.token })).status, 200);
+    const traffic = () => manager.answerRunQuestion(id, "What traffic does the Cloud Run revision receive?");
+    assert.match((await traffic()).details.join(" "), /currently receives 0%/);
+    writeFileSync(exposedRevision, review.revision);
+    assert.match((await traffic()).details.join(" "), /currently receives 100%/);
     const updates = readFileSync(log, "utf8").split("\n").filter(Boolean)
       .map((line) => JSON.parse(line) as string[]).filter((args) => args[2] === "update");
     assert.equal(updates.length, 1);

@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from "node:util";
 import { git } from "../exec.ts";
 import { readPublicPage } from "../public-web.ts";
 
-import type { DeploymentProvider } from "../config.ts";
+import type { DeploymentProvider, WorkflowDeploymentProvider } from "../config.ts";
+import type { BranchDeploymentSource } from "./workflow-deployment.ts";
 
 export type DeployAction = `${DeploymentProvider}-release`;
 export type RunQuestionAction = "deployment" | "draft-pr" | "cloud-release" | DeployAction | "budget" | "checks" | "preview" | "revision";
@@ -14,10 +15,23 @@ export interface RunAnswer {
   links?: Array<{ label: string; url: string }>;
   actions?: Array<{ label: string; action: RunQuestionAction }>;
   review?: DeployAction;
+  branchDeployment?: { source: BranchDeploymentSource & { target: string }; providers: WorkflowDeploymentProvider[]; spanish: boolean };
+}
+
+export function branchDeploymentRequest(text: string) {
+  if (text.trim().endsWith("?")) return;
+  const normalized = text.trim().toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replace(/[`"']/g, "")
+    .replace(/[.!]+$/, "").replace(/\s+/g, " ");
+  const es = /^(?:haz (?:el )?deploy|despliega|publica|haz (?:el )?despliegue)(?: (?:de |desde )?(?:lo que (?:esta|este) en )?(main|la rama principal))?(?: (?:en|a) (aws|azure|cloud run))?$/.exec(normalized);
+  const en = /^(?:please )?deploy(?: (?:from )?(main|the default branch))?(?: to (aws|azure|cloud run))?$/.exec(normalized);
+  const match = es ?? en;
+  if (match) return { spanish: Boolean(es), explicit: Boolean(match[1]), branch: match[1] === "main" ? "main" : undefined,
+    provider: (match[2] === "cloud run" ? "cloud-run" : match[2]) as WorkflowDeploymentProvider | undefined };
 }
 
 export function requestedDeploymentProviders(question: string): DeploymentProvider[] {
-  const patterns = { aws: /\b(?:aws|amazon web services)\b/i, azure: /\bazure\b/i, firebase: /\bfirebase\b/i };
+  const patterns = { aws: /\b(?:aws|amazon web services)\b/i, azure: /\bazure\b/i, firebase: /\bfirebase\b/i,
+    "cloud-run": /\bcloud run\b/i };
   return (Object.keys(patterns) as DeploymentProvider[]).filter((provider) => patterns[provider].test(question));
 }
 
@@ -25,7 +39,7 @@ export function runQuestionKind(question: string) {
   const text = question.toLowerCase();
   if (/\bdeploy\s+(?:it|this|now|the|from|to|on|via|using|main|aws|azure|firebase)\b|\bdeploy[.!]?\s*$|\brelease\s+(?:it\s+)?to\s+(?:aws|azure|firebase)\b/.test(text) &&
     !/\b(?:don't|don’t|do not|never|not to)\s+(?:deploy|release)\b/.test(text)) return "deploy-request";
-  if (/\b(?:deploy\w*|production|live site|is it live|firebase|aws|azure|cloud run|release)\b/.test(text)) return "deployment";
+  if (/\b(?:deploy\w*|production|live site|is it live|firebase|aws|azure|cloud run|release|publicaste|desplegaste|producci[oó]n|tr[aá]fico)\b/.test(text)) return "deployment";
   if (/\b(?:pull request|pr|merg\w*|github|push\w*)\b/.test(text)) return "publication";
   if (/\b(?:test\w*|checks?|e2e|verification|fail\w*)\b/.test(text)) return "checks";
   if (/\b(?:diff|changed|what did|delivered|files)\b/.test(text)) return "changes";

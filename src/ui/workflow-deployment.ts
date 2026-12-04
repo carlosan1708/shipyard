@@ -11,7 +11,10 @@ export interface WorkflowDeploymentReview extends DeploymentWorkflow {
   branch: string;
   head: string;
   workflowId: number;
+  branchRequest?: true;
 }
+
+export type BranchDeploymentSource = Pick<WorkflowDeploymentReview, "repository" | "branch" | "head">;
 
 export interface DeploymentWorkflowRun {
   id: number;
@@ -26,18 +29,26 @@ const githubRepoPath = (repository: string) => `repos/${new URL(repository).path
 export class WorkflowDeployments {
   constructor(private readonly signal: AbortSignal) {}
 
-  async prepare(repo: string, pullRequest: string | undefined, provider: WorkflowDeploymentProvider, config: DeploymentWorkflow):
+  async prepare(repo: string, pullRequest: string | undefined, provider: WorkflowDeploymentProvider, config: DeploymentWorkflow,
+    source?: BranchDeploymentSource):
     Promise<WorkflowDeploymentReview> {
     const repository = await githubOrigin(repo);
-    if (!repository || !pullRequest) throw new Error("Link a merged pull request from this repository’s GitHub origin.");
-    const pr = await inspectLinkedPullRequest(repo, repository, pullRequest, this.signal);
-    const { branch, head } = await draftBase(repo, repository, this.signal);
-    if (pr?.state !== "merged" || pr.base !== branch || !pr.mergeCommit || !/^[a-f0-9]{40}$/.test(pr.mergeCommit)) {
-      throw new Error("The linked pull request must be merged into the repository’s default branch.");
-    }
-    await fetchDraftBase(repo, { url: repository }, head, this.signal);
-    if (!await git(["merge-base", "--is-ancestor", pr.mergeCommit, head], repo).then(() => true, () => false)) {
-      throw new Error("The pull request’s merge commit is outside the current default branch history.");
+    if (!repository) throw new Error("Connect this repository to GitHub before deploying.");
+    const { branch, head } = await draftBase(repo, repository, this.signal, source?.branch === "main" ? "main" : undefined);
+    if (source) {
+      if (repository !== source.repository || branch !== source.branch || head !== source.head) {
+        throw new Error("The GitHub repository or branch changed. Request a fresh deployment review for the current commit.");
+      }
+    } else {
+      if (!pullRequest) throw new Error("Link a merged pull request from this repository’s GitHub origin.");
+      const pr = await inspectLinkedPullRequest(repo, repository, pullRequest, this.signal);
+      if (pr?.state !== "merged" || pr.base !== branch || !pr.mergeCommit || !/^[a-f0-9]{40}$/.test(pr.mergeCommit)) {
+        throw new Error("The linked pull request must be merged into the repository’s default branch.");
+      }
+      await fetchDraftBase(repo, { url: repository }, head, this.signal);
+      if (!await git(["merge-base", "--is-ancestor", pr.mergeCommit, head], repo).then(() => true, () => false)) {
+        throw new Error("The pull request’s merge commit is outside the current default branch history.");
+      }
     }
     const api = githubApi(repo, this.signal, 12_000);
     const path = githubRepoPath(repository);
@@ -55,14 +66,15 @@ export class WorkflowDeployments {
       throw new Error("Shipyard couldn’t read the configured GitHub Actions environment. Check that it exists and is accessible.");
     }
     validateDeploymentWorkflow(workflow);
-    return { ...config, token: randomBytes(24).toString("hex"), provider, repository, branch, head, workflowId };
+    return { ...config, token: randomBytes(24).toString("hex"), provider, repository, branch, head, workflowId,
+      ...(source ? { branchRequest: true } : {}) };
   }
 
   async dispatch(repo: string, review: WorkflowDeploymentReview, config: DeploymentWorkflow | undefined, beforeDispatch: () => void) {
     if (config?.workflow !== review.workflow || config.environment !== review.environment || await githubOrigin(repo) !== review.repository) {
       throw new Error("The deployment configuration changed. Verify it again before approving.");
     }
-    const current = await draftBase(repo, review.repository, this.signal);
+    const current = await draftBase(repo, review.repository, this.signal, review.branchRequest && review.branch === "main" ? "main" : undefined);
     if (current.branch !== review.branch || current.head !== review.head) {
       throw new Error("The default branch moved after review. Verify the latest commit before approving.");
     }

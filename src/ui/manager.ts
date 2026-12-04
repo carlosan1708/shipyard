@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { AgentAnswer, AgentAsk, AgentQuestion, AgentRunner } from "../agent.ts";
 import { attachmentContext, parseFeedbackAttachments, resolveAttachments, writeFeedbackAttachments, type FeedbackAttachment } from "../attachments.ts";
 import { BROWSER_CHECK, checkBrowser } from "../browser-check.ts";
-import { DEPLOYMENT_LABELS, SHIPYARD_ROOT, WORKFLOW_DEPLOYMENT_PROVIDERS, isBudget, providerOptions, resolveProvider, validateRunOptions, type DeploymentProvider, type Provider, type RunEffort, type ShipyardConfig, type Target } from "../config.ts";
+import { DEPLOYMENT_LABELS, SHIPYARD_ROOT, WORKFLOW_DEPLOYMENT_PROVIDERS, isBudget, isWorkflowDeploymentProvider, providerOptions, resolveProvider, validateRunOptions, type DeploymentProvider, type Provider, type RunEffort, type ShipyardConfig, type Target } from "../config.ts";
 import { addTargetToConfigFile, cloneRepo, defaultRepoRoots, findLocalRepos, inspectRepo, validateTargetName, type RepoInspection } from "../targets.ts";
 import { blockingFindings, DEFAULT_DEPS_REQUEST, isReviewVerdict } from "../prompts.ts";
 import {
@@ -32,12 +32,12 @@ import { MAX_PUBLIC_REFERENCES, missingReferencePermissions, parseReferencePermi
 import { canPreview, startPreview, type LocalPreview } from "./preview.ts";
 import { launchLocalApp, LOCAL_APP_SCHEMA } from "./local-app.ts";
 import { closedPullRequest, createRunPullRequest, draftBase, fetchDraftBase, githubOrigin, inspectLinkedPullRequest, linkedPullRequestState, pullRequestOptions, pushDestination, pushRunCommit, reopenRunPullRequest } from "./publication.ts";
-import { checkFirebaseHosting, requestedDeploymentProviders, runQuestionKind, type DeployAction, type RunAnswer } from "./run-question.ts";
+import { branchDeploymentRequest, checkFirebaseHosting, requestedDeploymentProviders, runQuestionKind, type DeployAction, type RunAnswer } from "./run-question.ts";
 import { describePullRequest, markdownCode, MAX_PULL_REQUEST_DESCRIPTION, reviewDraftBranch, type DraftReview } from "./draft-pr.ts";
 import { bugEvidence, verifyBugFix } from "../bug-verification.ts";
 import { CloudRunReleases } from "./cloud-release.ts";
 import { FirebaseHostingReleases } from "./firebase-release.ts";
-import { WorkflowDeployments } from "./workflow-deployment.ts";
+import { WorkflowDeployments, type BranchDeploymentSource } from "./workflow-deployment.ts";
 import { parseReferenceDraft, ReferenceHandoffs, type ReferenceScope } from "./reference-handoff.ts";
 import { CHAT_SCHEMA, ChatProviderError, chatProviderFailure, chatResearch, chatSourceUrl, isLocalRunQuestion, parseChatMessages, parseChatReply, type ChatReply } from "./chat.ts";
 import { isHostedProjectUrl, repositoryChat } from "./repository-chat.ts";
@@ -313,9 +313,31 @@ export class RunManager {
     if (this.shuttingDown) throw new UserError("Shipyard is shutting down");
     const messages = parseChatMessages(input.messages);
     if (!messages) throw new UserError("Enter a message of up to 3,500 characters");
-    const targets = this.targets();
     const run = typeof input.runId === "string" ? this.store.get(input.runId) : undefined;
+    if (input.runId && !run) throw new UserError("This run is no longer available");
+    if (run && input.target && input.target !== run.target) throw new UserError("Use a new chat to work on a different repository");
+    const targets = this.targets().filter(({ name }) => !run || name === run.target);
     const signal = AbortSignal.any([this.stopResultChecks.signal, disconnected]);
+    const question = messages.at(-1)!.content;
+    const branchRequest = branchDeploymentRequest(question);
+    const noAttachments = input.attachmentIds === undefined || Array.isArray(input.attachmentIds) && !input.attachmentIds.length;
+    if (branchRequest && (!run || branchRequest.explicit) && noAttachments) {
+      return this.answerBranchDeployment(run?.target ?? input.target, branchRequest, signal);
+    }
+    if (run?.deployment && noAttachments && isLocalRunQuestion(question) && runQuestionKind(question) === "deployment") {
+      const deployment = run.deployment;
+      const review = deployment.workflowReview ?? deployment.review ?? deployment.branchSource;
+      const heading = { verifying: "Verifying deployment", approval: "Deployment awaits approval", publishing: "Deployment in progress",
+        published: deployment.workflowRun ? "Deployment workflow succeeded" : "Deployment complete",
+        failed: "Deployment failed", cancelled: "Deployment cancelled" }[deployment.phase];
+      const details = [DEPLOYMENT_LABELS[deployment.provider], ...(review ? [`${run.target} · ${review.branch} · ${review.head.slice(0, 12)}`] : []),
+        ...(deployment.phase === "approval" ? ["Review the commit and destination in the approval card."] : []),
+        ...(deployment.phase === "published" && deployment.workflowRun ? ["GitHub confirmed the workflow result. Open it to review the rollout."] : []),
+        ...(run.error ? [run.error] : [])];
+      const url = run.firebaseRelease?.url ?? deployment.workflowRun?.url;
+      return { text: [heading, ...details].join("\n\n"), options: [], runAnswer: { heading, details,
+        links: url ? [{ label: run.firebaseRelease ? "Open live site" : "View GitHub Actions run", url }] : undefined } };
+    }
     const setup = !input.runId && await repositoryChat(messages, targets, this.canAddTargets ? {
       local: () => this.repoSuggestions(),
       hosted: (site, owner) => (this.opts.hostedRepositoryLookup ?? findHostedRepositories)(site, signal, owner),
@@ -326,9 +348,8 @@ export class RunManager {
     } : undefined);
     if (setup && !setup.needsResearch) return setup;
     const fallback: ChatReply | undefined = setup ? { text: setup.text, options: [], repoActions: setup.repoActions } : undefined;
-    const question = messages.at(-1)!.content;
     if (run?.finishedAt && !run.deployment && isLocalRunQuestion(question) &&
-        (input.attachmentIds === undefined || Array.isArray(input.attachmentIds) && !input.attachmentIds.length)) {
+        noAttachments) {
       const runAnswer = await this.answerRunQuestion(run.id, question);
       return { text: [runAnswer.heading, ...runAnswer.details].join("\n\n"), options: [], runAnswer };
     }
@@ -399,6 +420,7 @@ export class RunManager {
     const web = chatResearch(result.structured, searched, pages);
     if (fallback) return reply && web?.sources.length ? { ...fallback, text: reply.text, web } : fallback;
     if (!reply) throw new ChatProviderError("provider-response");
+    if (run) return { ...reply, options: [], ...(web ? { web } : {}) };
     return web ? { ...reply, web } : reply;
   }
 
@@ -956,8 +978,9 @@ export class RunManager {
     if (publication?.canDraftPullRequest && !prLink) actions.push({ label: "Review draft PR", action: "draft-pr" });
     if (result.canReleaseToCloudRun) actions.push({ label: "Review Cloud Run release", action: "cloud-release" });
     const requested = requestedDeploymentProviders(input);
-    const otherDestination = /\b(?:cloud run|netlify|vercel|staging|preview channel)\b/i.test(input);
     const target = this.opts.config.targets[run.target];
+    const otherDestination = /\b(?:netlify|vercel|staging|preview channel)\b/i.test(input) ||
+      requested.includes("cloud-run") && !target?.deployments?.["cloud-run"];
     const ready = run.status === "passed" && !result.latestRevisionId && pr?.state === "merged";
     const firebaseEligible = !otherDestination && (!requested.length || requested.includes("firebase")) &&
       ready && result.handoff.head && ["deploy-request", "deployment", "next"].includes(kind);
@@ -990,6 +1013,17 @@ export class RunManager {
     }
 
     if (kind === "deployment") {
+      if (run.cloudRelease && (requested.includes("cloud-run") || !requested.length && !otherDestination)) {
+        const release = run.cloudRelease;
+        const percentage = await this.cloudReleases.traffic(release).catch(() => undefined);
+        links.unshift({ label: "View revision and traffic in Cloud Run",
+          url: `https://console.cloud.google.com/run/detail/${encodeURIComponent(release.region)}/${encodeURIComponent(release.service)}/revisions?project=${encodeURIComponent(release.project)}` });
+        return { heading: percentage === undefined ? "Cloud Run traffic could not be confirmed" :
+          percentage === 0 ? "Cloud Run revision has no traffic" : "Cloud Run revision is serving traffic", details: [
+          percentage === undefined ? `${release.revision} was created with zero traffic. Check the current rollout in Cloud Run.` :
+            `${release.revision} currently receives ${percentage}% of the service traffic.`,
+        ], links, actions };
+      }
       const related = result.deploymentIds.map((id) => this.store.get(id)?.deployment)
         .find((deployment) => deployment && (requested.length ? requested.includes(deployment.provider) : deployment.provider !== "firebase"));
       if (related && related.provider !== "firebase") {
@@ -1024,9 +1058,6 @@ export class RunManager {
           ...(merged ? [merged] : []), "I couldn’t compare any changed site files. Check the live site or Firebase Hosting release history.",
         ], links, actions };
       }
-      if (run.cloudRelease && !requested.length) return { heading: "A Cloud Run revision was created", details: [
-        `${run.cloudRelease.revision} was recorded with zero traffic. Check Cloud Run to confirm whether it now serves traffic.`,
-      ], links, actions };
       return { heading: "Deployment could not be verified", details: [
         ...(merged ? [merged] : []), "The handoff has no verified deployment for this result. A passing run records project checks.",
       ], links, actions };
@@ -1054,13 +1085,83 @@ export class RunManager {
     return { heading: "Choose how to continue", details: ["I can check deployment, GitHub, project checks, changed files, and next steps for this run."], actions };
   }
 
-  private newDeploymentRun(source: RunRecord, provider: DeploymentProvider, id = makeRunId(`Deploy ${source.target} to ${provider}`)): RunRecord {
+  private async answerBranchDeployment(name: unknown, request: NonNullable<ReturnType<typeof branchDeploymentRequest>>, signal: AbortSignal): Promise<ChatReply> {
+    const say = (es: string, en: string) => request.spanish ? es : en;
+    const reply = (heading: string, details: string[], branchDeployment?: RunAnswer["branchDeployment"]): ChatReply => ({
+      text: [heading, ...details].join("\n\n"), options: [], runAnswer: { heading, details, branchDeployment },
+    });
+    const targets = this.targets();
+    const target = name ? targets.find(({ name: targetName }) => name === targetName) : targets.length === 1 ? targets[0] : undefined;
+    if (!target) return reply(say("Elige el repositorio que quieres desplegar.", "Choose the repository to deploy."),
+      [say("Usa el selector de repositorio y vuelve a pedir el despliegue.", "Use the repository selector and request deployment again.")]);
+    const providers = WORKFLOW_DEPLOYMENT_PROVIDERS.filter((provider) => target.deployments?.[provider] && (!request.provider || request.provider === provider));
+    const repo = await repoRoot(target.path).catch(() => undefined);
+    const repository = repo && await githubOrigin(repo);
+    if (!repository || !repo) return reply(say("Conecta el repositorio a GitHub.", "Connect the repository to GitHub."), [target.name]);
+    const source = await draftBase(repo, repository, signal, request.branch).catch(() => undefined);
+    signal.throwIfAborted();
+    if (!source) return reply(say("No pude verificar la rama en GitHub.", "Could not verify the branch on GitHub."),
+      [say(`Revisa el acceso a ${target.name} y vuelve a pedir el despliegue.`, `Check access to ${target.name}, then request deployment again.`)]);
+    const commit = `${target.name} · ${source.branch} · ${source.head.slice(0, 12)}`;
+    if (!providers.length) return reply(say("Falta un destino configurado para esta rama.", "This branch needs a configured deployment destination."),
+      [commit, say("Configura un workflow de despliegue de Cloud Run, AWS o Azure para este repositorio.", "Configure a Cloud Run, AWS, or Azure deployment workflow for this repository.")]);
+    return reply(say("Revisa el despliegue.", "Review the deployment."),
+      [commit, say("Shipyard verificará el workflow y el entorno antes de pedirte aprobación.", "Shipyard will verify the workflow and environment before asking for approval.")],
+      { source: { ...source, target: target.name, repository }, providers, spanish: request.spanish });
+  }
+
+  async branchDeployment(input: Record<string, unknown>) {
+    if (this.shuttingDown) throw new UserError("Shipyard is shutting down");
+    const source = input.source as (Partial<BranchDeploymentSource> & { target?: string }) | undefined;
+    const provider = input.provider;
+    const target = typeof source?.target === "string" ? this.targets().find(({ name }) => name === source.target) : undefined;
+    if (!target || !isWorkflowDeploymentProvider(provider) || !target.deployments?.[provider] || !source?.repository ||
+        typeof source.branch !== "string" || !source.branch || source.branch.length > 255 || typeof source.head !== "string" || !/^[a-f0-9]{40}$/.test(source.head)) {
+      throw new UserError("Choose a verified branch and configured deployment workflow");
+    }
+    const repo = await repoRoot(target.path).catch(() => undefined);
+    if (!repo || await githubOrigin(repo) !== source.repository) throw new UserError("The GitHub repository changed. Request a new deployment review");
+    const pending = this.store.list().find((entry) => {
+      const deployment = entry.deployment;
+      const saved = deployment?.branchSource;
+      return entry.repo === repo && entry.target === target.name && deployment?.provider === provider && saved &&
+        saved.branch === source.branch && saved.head === source.head && saved.repository === source.repository &&
+        (this.active.has(entry.id) || deployment.phase === "approval" || deployment.phase === "published" ||
+          deployment.phase === "publishing" || deployment.dispatchStarted && !deployment.workflowRun);
+    });
+    if (pending) return { run: pending };
+    const run = this.newDeploymentRun({ target: target.name, repo, branch: source.branch, baseSha: source.head }, provider);
+    run.deployment!.branchSource = { repository: source.repository, branch: source.branch, head: source.head };
+    return this.reviewDeployment(run, target);
+  }
+
+  private newDeploymentRun(source: Pick<RunRecord, "target" | "repo" | "branch" | "baseSha"> & Partial<Pick<RunRecord, "id" | "publication">>,
+    provider: DeploymentProvider, id = makeRunId(`Deploy ${source.target} to ${provider}`)): RunRecord {
     return {
       id, kind: "deployment", target: source.target, request: `Deploy ${source.target} to ${DEPLOYMENT_LABELS[provider]}`, status: "running", tags: [],
       repo: source.repo, branch: source.branch, baseSha: source.baseSha, worktree: "", createdAt: new Date().toISOString(), stages: [],
       totals: { costUsd: null, durationMs: 0, turns: 0, attempts: 0, reviewWaitMs: 0 },
       deployment: { provider, sourceRunId: source.id, pullRequest: source.publication?.pullRequestUrl, phase: "verifying" },
     };
+  }
+
+  private reviewDeployment(run: RunRecord, target: Target) {
+    const deployment = run.deployment!;
+    const provider = deployment.provider;
+    const config = provider === "firebase" ? undefined : target.deployments?.[provider];
+    if (provider !== "firebase" && !config) throw new UserError(`Configure the ${DEPLOYMENT_LABELS[provider]} workflow for ${target.name}`);
+    delete deployment.review;
+    delete deployment.workflowReview;
+    return this.startDeploymentTask(run, "verifying", async () => {
+      if (await repoRoot(target.path) !== run.repo) throw new Error("Configure the run’s original repository first.");
+      const review = provider === "firebase" ?
+        deployment.review = await this.firebaseReleases.prepare({ id: run.id, repo: run.repo, pullRequest: deployment.pullRequest }, (worktree) =>
+          this.runProjectChecks(target, worktree, Boolean(target.browserCheck))) :
+        deployment.workflowReview = await this.workflowDeployments.prepare(run.repo, deployment.pullRequest, provider, config!, deployment.branchSource);
+      deployment.phase = "approval";
+      run.branch = review.branch;
+      run.baseSha = review.head;
+    });
   }
 
   private trackDeployment(runId: string) {
@@ -1142,7 +1243,7 @@ export class RunManager {
         throw new UserError("Start a deployment from the completed run with a linked pull request");
       }
       const provider = input.provider;
-      if (provider !== "firebase" && provider !== "aws" && provider !== "azure") throw new UserError("Choose a deployment provider");
+      if (provider !== "firebase" && !isWorkflowDeploymentProvider(provider)) throw new UserError("Choose a deployment provider");
       if (provider !== "firebase" && !target.deployments?.[provider]) {
         throw new UserError(`Configure the ${DEPLOYMENT_LABELS[provider]} deployment workflow for ${target.name}`);
       }
@@ -1167,19 +1268,7 @@ export class RunManager {
     }
     if (input.action === "review" && !["published", "cancelled"].includes(deployment.phase) && !deployment.dispatchStarted) {
       if (deployment.phase === "approval") return { run };
-      if (provider !== "firebase" && !config) throw new UserError(`Configure the ${DEPLOYMENT_LABELS[provider]} workflow for ${target.name}`);
-      delete deployment.review;
-      delete deployment.workflowReview;
-      return this.startDeploymentTask(run, "verifying", async () => {
-        if (await repoRoot(target.path) !== run.repo) throw new Error("Configure the run’s original repository first.");
-        const review = provider === "firebase" ?
-          deployment.review = await this.firebaseReleases.prepare({ id: run.id, repo: run.repo, pullRequest: deployment.pullRequest }, (worktree) =>
-            this.runProjectChecks(target, worktree, Boolean(target.browserCheck))) :
-          deployment.workflowReview = await this.workflowDeployments.prepare(run.repo, deployment.pullRequest, provider, config!);
-        deployment.phase = "approval";
-        run.branch = review.branch;
-        run.baseSha = review.head;
-      });
+      return this.reviewDeployment(run, target);
     }
     const review = deployment.review ?? deployment.workflowReview;
     if (input.action !== "deploy" || input.confirm !== true || deployment.phase !== "approval" || !review || input.token !== review.token) {
