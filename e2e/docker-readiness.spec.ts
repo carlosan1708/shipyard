@@ -80,3 +80,42 @@ test("the dashboard skips Docker when no project requires it", async ({ page }, 
     await stop();
   }
 });
+
+test("a failed Docker Desktop launch leaves a visible error and a manual recovery action", async ({ page }, info) => {
+  const commands: string[][] = [];
+  let linuxAvailable = false;
+  const stop = await openDashboard(page, info.outputPath("workspace"), async (args) => {
+    commands.push(args);
+    if (args[1] === "start") return { code: 1, output: "Desktop startup unavailable", timedOut: false };
+    if (args[1] === "version") return { code: 0, output: "Docker Desktop", timedOut: false };
+    return linuxAvailable ? { code: 0, output: "linux", timedOut: false } : { code: 1, output: "offline", timedOut: false };
+  });
+  try {
+    const setup = page.getByRole("region", { name: "Docker setup" });
+    await setup.getByRole("button", { name: "Start Docker Desktop" }).click();
+    await expect(setup).toContainText("Could not start Docker Desktop");
+    await expect(setup.getByRole("button", { name: "Check again" })).toBeEnabled();
+    await expect(page.getByRole("textbox", { name: "Message" })).toBeEnabled();
+
+    linuxAvailable = true;
+    await setup.getByRole("button", { name: "Check again" }).click();
+    await expect(setup).toBeHidden();
+    expect(commands.filter((args) => args[1] === "start")).toHaveLength(1);
+  } finally { await stop(); }
+});
+
+test("a CLI-only installation can recheck Docker even without a Desktop launcher", async ({ page }, info) => {
+  let available = false;
+  const stop = await openDashboard(page, info.outputPath("workspace"), async (args) => {
+    if (args[0] === "desktop") return { code: 1, output: "unknown command", timedOut: false };
+    return available ? { code: 0, output: "linux", timedOut: false } : { code: 1, output: "offline", timedOut: false };
+  });
+  try {
+    const setup = page.getByRole("region", { name: "Docker setup" });
+    await expect(setup).toContainText("Docker is unavailable");
+    await expect(setup.getByRole("button", { name: "Start Docker Desktop" })).toBeHidden();
+    available = true;
+    await setup.getByRole("button", { name: "Check again" }).click();
+    await expect(setup).toBeHidden();
+  } finally { await stop(); }
+});

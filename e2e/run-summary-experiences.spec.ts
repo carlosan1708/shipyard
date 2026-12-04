@@ -184,7 +184,13 @@ test("run controls stay available above the conversation and can request a pause
   await controls.getByRole("button", { name: "Activity" }).click();
   await expect(page.getByText("Run activity", { exact: true })).toBeFocused();
   await controls.getByRole("button", { name: "Stop run" }).click();
-  await expect(page.getByRole("region", { name: "Run action" }).getByRole("button", { name: "Confirm stop" })).toBeVisible();
+  const runAction = page.getByRole("region", { name: "Run action" });
+  await expect(runAction.getByRole("button", { name: "Confirm stop" })).toBeVisible();
+  await runAction.getByRole("button", { name: "Dismiss" }).click();
+  const composer = page.getByRole("textbox", { name: "Message" });
+  await composer.fill("Stop this run");
+  await composer.press("Enter");
+  await expect(runAction.getByRole("button", { name: "Confirm stop" })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   expect(actions).toEqual(["pause-after-step", "cancel-pause"]);
 });
@@ -343,6 +349,23 @@ test("a stopped run shows resume as the next step without starting it", async ({
   expect(submissions).toEqual([`/api/runs/${stopped.id}/resume`]);
 });
 
+test("a timed-out Docker check explains the failure and still offers to check saved edits", async ({ scenario, page }) => {
+  const failed = scenario.record("docker-timeout", "failed");
+  failed.stages = [{ name: "implement", role: "backend", status: "failed", attempts: [{
+    attempt: 1, agentOk: true, costUsd: 0, turns: 1, durationMs: 1200, summary: "Saved the changes.",
+    gates: [{ ...gate, runner: "docker", code: 124, timedOut: true }], passed: false,
+  }] }];
+  scenario.save(failed);
+  await page.route(`**/api/runs/${failed.id}/result`, (route) => route.fulfill({
+    json: { handoff: { uncommittedCount: 1 }, recheckStage: "implement", savedEditsCheck: "unchecked" },
+  }));
+  await scenario.open(failed.id);
+  const { update } = openRunControls(page);
+  await expect(update).toContainText("The previous Docker check timed out.");
+  await expect(update.getByRole("button", { name: "Check saved edits", exact: true })).toBeEnabled();
+  await expect(update).not.toContainText("internalSnippet");
+});
+
 test("a saved pause is visible in the run list and can be resumed", async ({ scenario, page }) => {
   const run = scenario.record("paused-run", "stopped");
   run.pausedAfter = "implement";
@@ -385,6 +408,27 @@ test("an unresolved code review shows its finding and offers a correction", asyn
   await update.getByRole("button", { name: "Fix review findings", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Review revision", exact: true })).toBeVisible();
   await expect(page.locator("#chat-revision")).toContainText(issue);
+});
+
+test("a failed result load offers a retry without leaving the run or submitting the draft", async ({ scenario, page }) => {
+  const run = scenario.record("retry-result", "passed");
+  scenario.save(run);
+  let available = false;
+  await page.route(`**/api/runs/${run.id}/result`, (route) => available
+    ? route.fulfill({ json: { handoff: { files: [{ status: "M", path: "app.js" }], fileCount: 1, uncommittedCount: 0 }, canGiveFeedback: true } })
+    : route.fulfill({ status: 503, json: { error: "Result temporarily unavailable" } }));
+  const submissions = actionRequests(page);
+  await scenario.open(run.id);
+  const { update, composer } = openRunControls(page);
+  await composer.fill("Keep this draft");
+  const retry = update.getByRole("button", { name: "Retry loading result", exact: true });
+  await expect(retry).toBeVisible();
+
+  available = true;
+  await retry.click();
+  await expect(update.getByRole("button", { name: "View changes", exact: true })).toBeVisible();
+  await expect(composer).toHaveValue("Keep this draft");
+  expect(submissions).toEqual([]);
 });
 
 test("an unchanged run explains no-op completion without urging the user to preview", async ({ scenario, page }) => {

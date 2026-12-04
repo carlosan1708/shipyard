@@ -4,6 +4,7 @@ import { copyFile, lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
+import { setTimeout as wait } from "node:timers/promises";
 import type { DockerChecks } from "./config.ts";
 import type { ExecResult } from "./exec.ts";
 import { checkCommand } from "./guards.ts";
@@ -102,6 +103,31 @@ function bindMount(path: string): string {
   return `type=bind,${/[,"]/.test(field) ? `"${field.replaceAll('"', '""')}"` : field},target=${workspace}`;
 }
 
+export class DockerCleanupError extends Error {
+  constructor(readonly container: string, reason: string) {
+    super(`${DOCKER_CHECK_ERROR} Could not remove Docker container ${container}. ${reason}`.trim());
+  }
+}
+
+export async function removeCheckContainer(name: string, runDocker: DockerCommand = docker): Promise<void> {
+  if (!/^shipyard-check-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(name)) {
+    throw new Error(`${DOCKER_CHECK_ERROR} Invalid name for a saved test container.`);
+  }
+  const args = ["container", "rm", "--force", "--volumes", name];
+  let reason = "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) await wait(200);
+    try {
+      const cleanup = await runDocker(args, { timeoutMs: 10_000 });
+      if (!cleanup.timedOut && (cleanup.code === 0 || /No such container/i.test(cleanup.output))) return;
+      reason = cleanup.timedOut ? "Docker did not respond in time." : cleanup.output.trim();
+    } catch (error) {
+      reason = error instanceof Error ? error.message : String(error);
+    }
+  }
+  throw new DockerCleanupError(name, reason);
+}
+
 export async function dockerProjectCheck(command: string, cwd: string, options: DockerChecks, timeoutMs = 10 * 60_000,
   signal?: AbortSignal, runDocker: DockerCommand = docker): Promise<ExecResult> {
   const started = Date.now();
@@ -136,11 +162,16 @@ export async function dockerProjectCheck(command: string, cwd: string, options: 
     const snapshot = join(temporary, "checkout");
     await mkdir(snapshot);
     await copyCheckout(cwd, snapshot, check, signal);
-    const image = await invoke(["image", "inspect", options.image]);
-    if (image.code !== 0) {
+    const inspectImage = ["image", "inspect", "--format", "{{.Id}}", options.image];
+    let image = await invoke(inspectImage);
+    if (image.code !== 0 && /\bno such (?:image|object)\b/i.test(image.output)) {
       const pull = await invoke(["pull", options.image]);
       if (pull.code !== 0) throw new Error(`Could not load Linux Docker image ${options.image}. ${pull.output.trim()}`);
+      image = await invoke(inspectImage);
     }
+    if (image.code !== 0) throw new Error(`Could not inspect Docker image ${options.image}. ${image.output.trim()}`);
+    const imageId = image.output.trim().split(/\r?\n/).find((line) => /^sha256:[\da-f]{64}$/.test(line));
+    if (!imageId) throw new Error(`Docker did not return an image ID for ${options.image}.`);
 
     const run = async (script: string, network: "bridge" | "none") => {
       const name = `shipyard-check-${randomUUID()}`;
@@ -150,7 +181,7 @@ export async function dockerProjectCheck(command: string, cwd: string, options: 
         const create = await invoke(["container", "create", "--pull=never", "--name", name, "--network", network,
           "--init", "--user", user, "--cap-drop=ALL", "--security-opt=no-new-privileges", "--shm-size=256m",
           "--mount", bindMount(snapshot), "--workdir", workspace, "--env", "HOME=/tmp", "--env", "CI=1", "--env", "NO_COLOR=1",
-          "--entrypoint", "/bin/sh", options.image, "-c", script], { cancel: false, limit: 15_000 });
+          "--entrypoint", "/bin/sh", imageId, "-c", script], { cancel: false, limit: 15_000 });
         if (create.code !== 0) throw new Error(`Could not create the Docker check container. ${create.output.trim()}`);
         const execution = await invoke(["container", "start", "--attach", name]);
         const inspect = await invoke(["container", "inspect", "--format", "{{json .State}}", name]);
@@ -161,10 +192,8 @@ export async function dockerProjectCheck(command: string, cwd: string, options: 
         }
         return { code: state.ExitCode!, output: execution.output };
       } finally {
-        const cleanup = await runDocker(["container", "rm", "--force", "--volumes", name], { timeoutMs: 15_000 });
-        if (cleanup.code !== 0 && !/No such container/i.test(cleanup.output)) {
-          throw new Error(`Could not remove Docker container ${name}. ${cleanup.output.trim()}`);
-        }
+        // Cleanup has its own deadline and still runs after the check is cancelled.
+        await removeCheckContainer(name, runDocker);
       }
     };
 
@@ -175,9 +204,7 @@ export async function dockerProjectCheck(command: string, cwd: string, options: 
     const output = await run(command, "none");
     return result(output.code, output.output);
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith("Could not remove Docker container")) {
-      throw new Error(`${DOCKER_CHECK_ERROR} ${error.message}`);
-    }
+    if (error instanceof DockerCleanupError) throw error;
     if (signal?.aborted) return result(130, "Docker project check cancelled.");
     if (timedOut) return result(124, error instanceof Error ? error.message : "Docker project check timed out.");
     const reason = error instanceof Error ? error.message : String(error);

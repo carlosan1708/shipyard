@@ -5,6 +5,7 @@ import * as sqlite from "node:sqlite";
 import type { DatabaseSync } from "node:sqlite";
 
 const SCHEMA_VERSION = 1;
+const LOCK_WAIT_MS = 15_000;
 const RUN_ID = /^[\w-]+$/;
 const CHAT_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
@@ -182,19 +183,23 @@ function migrate(db: DatabaseSync, root: string): void {
 export class HistoryDatabase {
   readonly path: string;
   private connection?: DatabaseSync;
+  private closed = false;
 
   constructor(private readonly root: string) {
     this.path = join(root, "shipyard.sqlite3");
   }
 
   get db(): DatabaseSync {
+    if (this.closed) throw new Error("History is closed");
     if (this.connection) return this.connection;
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
     try { closeSync(openSync(this.path, "wx", 0o600)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     const db = new sqlite.DatabaseSync(this.path);
     try {
-      db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;");
+      // Fresh databases use SQLite's default rollback journal. Leave the journal mode alone
+      // when opening another connection so it can join an active writer.
+      db.exec(`PRAGMA busy_timeout = ${LOCK_WAIT_MS}; PRAGMA synchronous = FULL;`);
       db.function("history_fold", { deterministic: true }, (value) => typeof value === "string" ? foldHistorySearch(value) : "");
       migrate(db, this.root);
       this.connection = db;
@@ -236,7 +241,7 @@ export class HistoryDatabase {
         // Own the connection so a dashboard shutdown cannot close it during a backup.
         const source = new sqlite.DatabaseSync(this.path, { readOnly: true });
         try {
-          source.exec("PRAGMA busy_timeout = 5000;");
+          source.exec(`PRAGMA busy_timeout = ${LOCK_WAIT_MS};`);
           await sqlite.backup(source, temporary);
         }
         finally { source.close(); }
@@ -256,5 +261,6 @@ export class HistoryDatabase {
   close(): void {
     this.connection?.close();
     this.connection = undefined;
+    this.closed = true;
   }
 }

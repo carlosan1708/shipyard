@@ -1393,7 +1393,8 @@ function runSummary(run, result) {
     ...summary, next: "There’s a newer revision on this branch.", action: { label: "Open latest revision", runId: result.latestRevisionId },
   };
   if (result.loading) return { ...summary, next: "Loading the options for this run…" };
-  if (result.error) return { ...summary, next: "Open this run again to reload its result." };
+  if (result.error) return { ...summary, next: "Shipyard couldn’t load the run result.",
+    action: { label: "Retry loading result", retryResult: true } };
   const offer = (label, command, next) => ({ ...summary, next, action: { label, command } });
   if (result.budgetPause) return offer("Review budget", "Increase budget", "Review a new budget before continuing.");
   const finalReview = run.stages.at(-1);
@@ -1413,6 +1414,11 @@ function runSummary(run, result) {
     return offer("Continue run", "Continue this run", "The saved edits passed their checks. You can continue.");
   }
   if (result.canResumeProjectCheck || !run.cleanedUp && ["stopped", "interrupted"].includes(status)) {
+    if (run.dockerCleanup) return {
+      ...offer("Resume run", "Resume run", "When Docker is available, resume to remove the container and continue."),
+      heading: status === "error" ? "Docker needs attention" : summary.heading,
+      description: "Docker couldn’t remove the test container.",
+    };
     if (result.canResumeProjectCheck && run.error?.startsWith("Could not run the project check in Docker:")) {
       return { ...offer("Resume run", "Resume run", "Resolve the Docker issue above, then resume this run."),
         heading: "Docker needs attention", description: run.error.slice("Could not run the project check in Docker:".length).trim().slice(0, 320) };
@@ -1421,7 +1427,16 @@ function runSummary(run, result) {
       `Paused after ${stageLabel(run.pausedAfter)}. Resume to continue to the next step.` : "Continue from the saved worktree.");
   }
   if (result.canFixRevision) return offer("Retry repair", "Retry repair", "The crew can retry the failed check.");
-  if (result.recheckStage) return offer("Check saved edits", "Check saved edits", "Run the checks again on the saved edits.");
+  if (result.recheckStage) {
+    const stage = run.stages.findLast(({ name }) => name === result.recheckStage);
+    const checks = result.savedEditsCheck === "failed" ? run.verification?.checks : stage?.attempts.at(-1)?.gates;
+    const failure = checks?.find((gate) => gate.runner === "docker" && !gateOk(gate));
+    const recovery = offer("Check saved edits", "Check saved edits", "Run the checks again on the saved edits.");
+    if (!failure) return recovery;
+    if (failure.timedOut) return { ...recovery, description: "The previous Docker check timed out." };
+    if (failure.expectFailure) return { ...recovery, description: "The previous Docker check didn’t reproduce the reported bug." };
+    return { ...recovery, description: `The previous Docker check failed (exit code ${failure.code}).` };
+  }
   if (result.canPrepareBranch) return offer("Review branch cleanup", "Review branch cleanup", "Review the branch before continuing.");
   const publishing = isDeployCommand(normalizeRunCommand(run.request ?? "")) || chat.messages.some((message) =>
     message.role === "user" && message.runId === run.id && !message.bundle && isDeployCommand(normalizeRunCommand(message.content ?? "")));
@@ -1488,6 +1503,13 @@ function renderChatRunUpdate(run, summary) {
 
 async function useRunUpdateAction(run, action) {
   if (run.id !== chat.runId) return;
+  if (action.retryResult) {
+    if (state.results.get(run.id)?.error) {
+      loadResult(run.id);
+      schedule("detail");
+    }
+    return;
+  }
   if (action.panel) return openRunPanel(run, action.panel);
   if (action.reviewChanges) {
     state.runDetailsOpen = true;
@@ -1515,7 +1537,7 @@ async function useRunUpdateAction(run, action) {
   const command = runCommands(run, result).find(({ label }) => label === action.command);
   if (!command?.execute) return toast("That action is no longer available.", true);
   if (chat.runAction?.busy) return;
-  const draft = { runId: run.id, id: command.id, label: command.id === "stop" ? "Confirm stop" : command.label, hint: command.hint };
+  const draft = { runId: run.id, id: command.id, label: command.label, hint: command.hint };
   if (command.id === "preview" || command.id === "open-local-app") {
     const tab = window.open("about:blank", "_blank");
     if (tab) tab.opener = null;
@@ -3325,7 +3347,7 @@ function renderRunAction() {
     ...[draft.outcome?.text ?? draft.hint].filter(Boolean).map((message) =>
       h("p", { text: message, role: draft.outcome?.error ? "alert" : "status" })),
     h("div", { class: "actions" },
-      launch ?? chatButton(draft.busy ? "Working…" : draft.label, () => confirmRunAction(draft),
+      launch ?? chatButton(draft.busy ? "Working…" : draft.id === "stop" ? "Confirm stop" : draft.label, () => confirmRunAction(draft),
         { class: "btn btn-primary btn-sm", disabled: draft.busy }),
       chatButton("Dismiss", () => { chat.runAction = null; renderRunAction(); }, { disabled: draft.busy })),
   );

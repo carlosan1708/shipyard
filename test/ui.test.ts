@@ -1009,12 +1009,19 @@ test("bulk archiving keeps active runs and restores the same saved worktrees", {
 
     assert.equal((await bulk([id, "../outside"], true)).status, 400);
     assert.equal(manager.store.get(id)?.archivedAt, undefined);
-    const archive = await bulk([id, "active-run", "stopped-run", id], true);
+    const visibleWhenBroadcast: Array<[boolean, boolean]> = [];
+    manager.bus.on("message", (message) => {
+      if (message.type === "run" && message.run.archivedAt) {
+        visibleWhenBroadcast.push([Boolean(manager.store.get(id)?.archivedAt), Boolean(manager.store.get("stopped-run")?.archivedAt)]);
+      }
+    });
+    const archive = await bulk([id, "active-run", "stopped-run", id, "missing-run"], true);
     assert.equal(archive.status, 200);
     assert.deepEqual(JSON.parse(archive.body), {
       updated: [id, "stopped-run"],
-      skipped: [{ id: "active-run", reason: "This run is active in another Shipyard process" }],
+      skipped: [{ id: "active-run", reason: "This run is active in another Shipyard process" }, { id: "missing-run", reason: "No such run" }],
     });
+    assert.deepEqual(visibleWhenBroadcast, [[true, true], [true, true]]);
     assert.ok(manager.store.get(id)?.archivedAt);
     assert.ok(manager.store.get("stopped-run")?.archivedAt);
     assert.equal(manager.store.get("active-run")?.archivedAt, undefined);

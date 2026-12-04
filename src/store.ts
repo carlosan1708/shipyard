@@ -180,6 +180,8 @@ export interface RunRecord {
   /** durationMs is wall-clock time; reviewWaitMs is the part spent waiting for a human (checkpoints, questions, permissions). */
   totals: { costUsd: number | null; usage?: TokenUsage; durationMs: number; turns: number; attempts: number; reviewWaitMs: number };
   error?: string;
+  /** Name of a test container Docker could not remove before the run ended. */
+  dockerCleanup?: string;
   /** The run errored before producing anything, so its worktree and branch were removed. */
   cleanedUp?: boolean;
   /** Most recent browser verification requested from the completed result. */
@@ -312,13 +314,21 @@ export class RunStore {
   }
 
   update(runId: string, change: (run: RunRecord) => boolean): { run: RunRecord; changed: boolean } | null {
-    return this.history.transaction(() => {
-      const run = this.get(runId);
-      if (!run) return null;
-      const changed = change(run);
+    const [outcome] = this.updateMany([runId], change);
+    if (outcome && "error" in outcome) throw outcome.error;
+    return outcome?.result ?? null;
+  }
+
+  updateMany(runIds: Iterable<string>, change: (run: RunRecord) => boolean) {
+    return this.history.transaction(() => Array.from(runIds, (id) => {
+      const run = this.get(id);
+      if (!run) return { id, result: null };
+      let changed: boolean;
+      try { changed = change(run); }
+      catch (error) { return { id, error }; }
       if (changed) this.saveRecord(run);
-      return { run, changed };
-    });
+      return { id, result: { run, changed } };
+    }));
   }
 
   delete(runId: string): boolean {

@@ -7,7 +7,7 @@ import { BROWSER_CHECK, checkBrowser } from "./browser-check.ts";
 import { BROWSER_TOOL_NOTE } from "./browser-tool.ts";
 import { recordBugExpectation, verifyBugFix } from "./bug-verification.ts";
 import { providerOptions, type Provider, type RunEffort, type ShipyardConfig, type Target } from "./config.ts";
-import { requireDockerChecks } from "./docker-check.ts";
+import { DockerCleanupError, removeCheckContainer, requireDockerChecks } from "./docker-check.ts";
 import { git, isProjectCheckSandboxError, sh, tail, type ExecResult } from "./exec.ts";
 import { inLane, type Lane } from "./guards.ts";
 import {
@@ -423,7 +423,12 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
   };
 
   try {
-    if (target.checksDocker) await requireDockerChecks(deps.control?.stopSignal);
+    if (target.checksDocker || run.dockerCleanup) await requireDockerChecks(deps.control?.stopSignal);
+    if (run.dockerCleanup) {
+      await removeCheckContainer(run.dockerCleanup);
+      delete run.dockerCleanup;
+      deps.store.save(run);
+    }
     const missingReferences = missingReferencePermissions(request, referenceUrls);
     const recorded = new Map((run.references ?? []).map((check) => [check.url ?? check.label, check]));
     const saveReference = (check: ReferenceCheck) => {
@@ -857,6 +862,12 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
     }
     return finish("passed");
   } catch (err) {
+    if (err instanceof DockerCleanupError) {
+      run.dockerCleanup = err.container;
+      run.error = err.message;
+      log(`  error: ${run.error}`);
+      return finish("error");
+    }
     if (deps.control?.stopped || err instanceof RunStoppedError) return finish("stopped");
     run.error = err instanceof Error ? err.message : String(err);
     if (err instanceof BudgetReachedError) {

@@ -189,9 +189,9 @@ test("opens in chat and carries a revised crew into the confirmed run", async ({
   const reviewed = conversation.getByRole("button", { name: "Review setup for Reviewed change" });
   await expect(reviewed).toBeVisible();
   const sequence = reviewed.locator("xpath=ancestor::article[1]").getByRole("list", { name: "Subagents in execution order" });
-  await expect(sequence.getByRole("listitem")).toHaveCount(6);
   await expect(sequence.getByRole("listitem").first()).toContainText("planner");
-  await expect(sequence.getByRole("listitem").last()).toContainText("Repair if E2E fails");
+  await expect(sequence.getByRole("listitem").filter({ hasText: "Repair if E2E fails" })).toBeVisible();
+  await expect(sequence.getByRole("listitem").last()).toContainText("Code review after corrections");
   await expect(page.getByRole("complementary", { name: "Runs" }).getByText("No runs yet.", { exact: false })).toBeVisible();
   await reviewed.click();
   const settings = page.getByRole("dialog", { name: "New run" });
@@ -309,7 +309,8 @@ test("shows the approved bug behavior, both test outcomes, and the fix diff", as
   await expect(decisions.getByText("Expected behavior", { exact: true })).toBeVisible();
   await decisions.getByRole("button", { name: "Approve expected behavior" }).click();
   const run = page.getByRole("complementary", { name: "Run progress" });
-  await expect(run.getByText("Passed", { exact: true }).first()).toBeVisible();
+  await expect(conversation.getByRole("region", { name: "Run update" }).getByRole("heading", { name: "Run complete", exact: true }))
+    .toBeVisible({ timeout: 40_000 });
   await run.getByRole("button", { name: "Run details", exact: true }).click();
   const regression = run.getByRole("region", { name: "Bug verification" });
   await expect(regression).toBeHidden();

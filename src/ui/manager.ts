@@ -79,10 +79,12 @@ export class LiveRunStore extends RunStore {
     this.emit({ type: "run", run: structuredClone(run) });
   }
 
-  override update(runId: string, change: (run: RunRecord) => boolean) {
-    const result = super.update(runId, change);
-    if (result?.changed) this.emit({ type: "run", run: structuredClone(result.run) });
-    return result;
+  override updateMany(runIds: Iterable<string>, change: (run: RunRecord) => boolean) {
+    const outcomes = super.updateMany(runIds, change);
+    for (const { result } of outcomes) {
+      if (result?.changed) this.emit({ type: "run", run: structuredClone(result.run) });
+    }
+    return outcomes;
   }
 
   override event(runId: string, event: Record<string, unknown>): void {
@@ -797,7 +799,12 @@ export class RunManager {
   }
 
   setArchived(runId: string, archived: boolean): RunRecord {
-    return this.saveArchived(runId, archived);
+    const result = this.store.update(runId, (run) => {
+      this.requireInactive(run);
+      return this.setArchiveTime(run, archived ? new Date().toISOString() : undefined);
+    });
+    if (!result) throw new UserError("No such run");
+    return result.run;
   }
 
   setArchivedRuns(ids: unknown, archived: unknown) {
@@ -806,33 +813,27 @@ export class RunManager {
       throw new UserError("Choose runs to archive or restore");
     }
     const waiting = new Set(this.inbox().map(({ runId }) => runId));
+    const archivedAt = archived ? new Date().toISOString() : undefined;
+    const outcomes = this.store.updateMany(new Set<string>(ids), (run) => {
+      this.requireInactive(run);
+      if (archived && (!run.finishedAt || run.status === "running" || waiting.has(run.id) || run.deployment?.phase === "approval")) {
+        throw new UserError("The run must finish before it can be archived in bulk");
+      }
+      return this.setArchiveTime(run, archivedAt);
+    });
     const updated: string[] = [];
     const skipped: Array<{ id: string; reason: string }> = [];
-    for (const id of new Set<string>(ids)) {
-      try {
-        this.saveArchived(id, archived, (run) => {
-          if (archived && (!run.finishedAt || run.status === "running" || waiting.has(id) || run.deployment?.phase === "approval")) {
-            throw new UserError("The run must finish before it can be archived in bulk");
-          }
-        });
-        updated.push(id);
-      } catch (error) {
-        skipped.push({ id, reason: error instanceof UserError ? error.message : "Could not save the run" });
-      }
+    for (const { id, result, error } of outcomes) {
+      if (result) updated.push(id);
+      else skipped.push({ id, reason: error instanceof UserError ? error.message : error ? "Could not save the run" : "No such run" });
     }
     return { updated, skipped };
   }
 
-  private saveArchived(runId: string, archived: boolean, validate?: (run: RunRecord) => void): RunRecord {
-    const result = this.store.update(runId, (run) => {
-      this.requireInactive(run);
-      validate?.(run);
-      if (Boolean(run.archivedAt) === archived) return false;
-      run.archivedAt = archived ? new Date().toISOString() : undefined;
-      return true;
-    });
-    if (!result) throw new UserError("No such run");
-    return result.run;
+  private setArchiveTime(run: RunRecord, archivedAt: string | undefined): boolean {
+    if (Boolean(run.archivedAt) === Boolean(archivedAt)) return false;
+    run.archivedAt = archivedAt;
+    return true;
   }
 
   acknowledgeCompletion(runId: string, finishedAt: string): RunRecord {
@@ -1554,7 +1555,11 @@ export class RunManager {
       }
       const digest = recovery ? await editsDigest(run.worktree) : undefined;
       const hadBrowserFailure = recovery?.attempts.some(({ gates }) => gates.some(({ command }) => command === BROWSER_CHECK));
-      const checks = await this.runProjectChecks(target, run.worktree, Boolean(target.browserCheck && (includeBrowser || hadBrowserFailure || run.status === "stopped")));
+      const checks = await this.runProjectChecks(target, run.worktree, Boolean(target.browserCheck && (includeBrowser || hadBrowserFailure || run.status === "stopped")))
+        .catch((error: unknown) => {
+          if (error instanceof Error && isProjectCheckSandboxError(error.message)) throw new UserError(error.message);
+          throw error;
+        });
       const bugVerification = run.status === "passed" && run.bugVerification?.approved && !dirty
         ? await verifyBugFix(run, head, this.opts.config.worktreeRoot, undefined, this.stopResultChecks.signal)
         : undefined;
