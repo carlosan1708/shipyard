@@ -1,8 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { join } from "node:path";
-import { git } from "../src/exec.ts";
+import { checkExecutable, git } from "../src/exec.ts";
 import { runPipeline, makeRunId, commitTitle, type PipelineDeps } from "../src/pipeline.ts";
 import { loadRoles } from "../src/roles.ts";
 import { RunStore } from "../src/store.ts";
@@ -60,6 +62,94 @@ test("a failed gate goes back to the same session, then the run passes and commi
   assert.ok(run.totals.costUsd !== null);
   assert.ok(Math.abs(run.totals.costUsd - 0.3) < 1e-9);
   assert.equal(deps.store.get(run.id)?.status, "passed");
+});
+
+test("macOS project checks allow a Java HTTP server on IPv4 loopback", { skip: process.platform !== "darwin" }, async (t) => {
+  if (spawnSync("java", ["-version"]).status !== 0) return t.skip("Requires a local JDK");
+  const worktree = tempDir("af-java-loopback-");
+  const source = join(worktree, "Loopback.java");
+  try {
+    writeFileSync(source, `import com.sun.net.httpserver.HttpServer;
+import java.net.InetSocketAddress;
+class Loopback {
+  public static void main(String[] args) throws Exception {
+    var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.start();
+    System.out.println("Loopback listener started");
+    server.stop(0);
+  }
+}`);
+    const result = await checkExecutable("java", [source], worktree, 15_000);
+    assert.equal(result.code, 0, result.output);
+    assert.match(result.output, /Loopback listener started/);
+  } finally { rmSync(worktree, { recursive: true, force: true }); }
+});
+
+test("timing out a macOS check also stops detached test servers", { skip: process.platform !== "darwin" }, async () => {
+  const worktree = tempDir("af-detached-check-");
+  const script = join(worktree, "start.cjs");
+  const server = createServer();
+  let childPid: number | undefined;
+  try {
+    writeFileSync(script, `const { spawn } = require('node:child_process');
+const child = spawn(process.execPath, ['-e', "const s = require('node:net').createServer(); s.listen(0, '127.0.0.1', () => process.send(s.address().port));"],
+  { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+child.once('message', (port) => { console.log(JSON.stringify({ port, pid: child.pid })); child.disconnect(); });
+setInterval(() => {}, 1000);
+`);
+    const result = await checkExecutable(process.execPath, [script], worktree, 2500);
+    assert.equal(result.timedOut, true, result.output);
+    const { port, pid } = JSON.parse(result.output.trim()) as { port: number; pid: number };
+    childPid = pid;
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(port, "127.0.0.1", () => resolve());
+    });
+    childPid = undefined;
+  } finally {
+    server.close();
+    if (childPid) try { process.kill(childPid, "SIGKILL"); } catch { /* The check may already have stopped it. */ }
+    rmSync(worktree, { recursive: true, force: true });
+  }
+});
+
+test("a blocked project check preserves test edits without retrying or starting repair", async () => {
+  const { runner, deps, target } = await setup([fixAdd, writeE2E("assert.equal(add(1, 1), 2);")]);
+  writeFiles(target.path, {
+    "package.json": JSON.stringify({ scripts: { test: 'node -e "0"', check: "node blocked-check.cjs" } }),
+    "blocked-check.cjs": "console.error('npm error code ENOTCACHED'); process.exitCode = 1;\n",
+  });
+  const { commitAll } = await import("../src/worktree.ts");
+  await commitAll(target.path, "Add the project check");
+  target.e2e = "npm run check";
+
+  const run = await runPipeline({ target, kind: "feature", request: "Check addition", crew: ["e2e", "repair"] }, deps);
+  assert.equal(run.status, "failed");
+  assert.deepEqual(runner.calls.map(({ role }) => role.name), ["backend", "e2e-tester"]);
+  const stage = run.stages.at(-1)!;
+  assert.equal(stage.name, "e2e");
+  assert.equal(stage.attempts.length, 1);
+  assert.equal(stage.attempts[0]?.gates.at(-1)?.blocker, "dependencies");
+  assert.equal(stage.commit, undefined);
+  assert.ok(existsSync(join(run.worktree, "e2e/add.e2e.test.js")));
+});
+
+test("the E2E stage runs the existing tests when the tester makes no edits", async () => {
+  const { deps, target } = await setup([
+    (req) => {
+      fixAdd(req);
+      writeUnitTest(req);
+      writeE2E("assert.equal(add(2, 3), 5);")(req);
+    },
+    () => ({ summary: "The existing tests exercise the requested behavior." }),
+  ]);
+
+  const run = await runPipeline({ target, kind: "feature", request: "Add numbers", crew: ["e2e"] }, deps);
+  const e2e = run.stages.at(-1)!;
+  assert.equal(run.status, "passed");
+  assert.equal(e2e.name, "e2e");
+  assert.equal(e2e.attempts[0]?.gates[0]?.code, 0);
+  assert.equal(e2e.commit, undefined);
 });
 
 test("an E2E failure is sent back to the implementer, and out-of-lane edits by the tester are reverted", async () => {

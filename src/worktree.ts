@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { lstat } from "node:fs/promises";
@@ -117,6 +118,10 @@ export async function worktreeSnapshot(cwd: string): Promise<string> {
     return [path, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join("\0");
   }));
   return JSON.stringify([head, branch, diff, files]);
+}
+
+export function worktreeSnapshotDigest(snapshot: string): string {
+  return createHash("sha256").update(snapshot).digest("hex");
 }
 
 /** Undo changes to the given files: restore tracked ones from HEAD, delete untracked ones. */

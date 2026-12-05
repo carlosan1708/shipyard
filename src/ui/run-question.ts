@@ -22,17 +22,17 @@ export function branchDeploymentRequest(text: string) {
   if (text.trim().endsWith("?")) return;
   const normalized = text.trim().toLowerCase().normalize("NFD").replace(/\p{M}/gu, "").replace(/[`"']/g, "")
     .replace(/[.!]+$/, "").replace(/\s+/g, " ");
-  const es = /^(?:haz (?:el )?deploy|despliega|publica|haz (?:el )?despliegue)(?: (?:de |desde )?(?:lo que (?:esta|este) en )?(main|la rama principal))?(?: (?:en|a) (aws|azure|cloud run))?$/.exec(normalized);
-  const en = /^(?:please )?deploy(?: (?:from )?(main|the default branch))?(?: to (aws|azure|cloud run))?$/.exec(normalized);
+  const es = /^(?:haz (?:el )?deploy|despliega|publica|haz (?:el )?despliegue)(?: (?:de |desde )?(?:lo que (?:esta|este) en )?(main|la rama principal))?(?: (?:en|a) (aws|azure|cloud run|firebase))?$/.exec(normalized);
+  const en = /^(?:please )?deploy(?: (?:from )?(main|the default branch))?(?: to (aws|azure|cloud run|firebase))?$/.exec(normalized);
   const match = es ?? en;
   if (match) return { spanish: Boolean(es), explicit: Boolean(match[1]), branch: match[1] === "main" ? "main" : undefined,
-    provider: (match[2] === "cloud run" ? "cloud-run" : match[2]) as WorkflowDeploymentProvider | undefined };
+    provider: (match[2] === "cloud run" ? "cloud-run" : match[2] === "firebase" ? "firebase-workflow" : match[2]) as WorkflowDeploymentProvider | undefined };
 }
 
 export function requestedDeploymentProviders(question: string): DeploymentProvider[] {
   const patterns = { aws: /\b(?:aws|amazon web services)\b/i, azure: /\bazure\b/i, firebase: /\bfirebase\b/i,
     "cloud-run": /\bcloud run\b/i };
-  return (Object.keys(patterns) as DeploymentProvider[]).filter((provider) => patterns[provider].test(question));
+  return (Object.keys(patterns) as Array<keyof typeof patterns>).filter((provider) => patterns[provider].test(question));
 }
 
 export function runQuestionKind(question: string) {

@@ -105,18 +105,20 @@ export class CodexAgentRunner implements AgentRunner {
     let scratch: string | undefined;
     let browser: Awaited<ReturnType<typeof startAgentWebTools>> | undefined;
     try {
-      const cwd = realpathSync(req.cwd);
+      scratch = mkdtempSync(join(tmpdir(), "shipyard-codex-"));
+      const cwd = realpathSync(req.advisoryOnly === "offline" ? scratch : req.cwd);
       const head = req.advisoryOnly ? undefined : await git(["rev-parse", "HEAD"], cwd);
       const branch = req.advisoryOnly ? undefined : await git(["symbolic-ref", "HEAD"], cwd).catch((error) => {
         if (req.lane === "none") return ""; // Detached snapshots used by independent read-only reviews.
         throw error;
       });
-      scratch = mkdtempSync(join(tmpdir(), "shipyard-codex-"));
       const output = join(scratch, "final.txt");
       const config = (name: string, value: unknown) => ["-c", `${name}=${JSON.stringify(value)}`];
-      browser = await startAgentWebTools(req.advisoryOnly ? undefined : cwd, Boolean(req.browserAccess), req.signal,
-        (detail) => req.onEvent?.({ type: "tool", tool: "Browser", detail }),
-        (url) => req.onEvent?.({ type: "tool", tool: "WebRead", detail: url }));
+      if (req.advisoryOnly !== "offline") {
+        browser = await startAgentWebTools(req.advisoryOnly ? undefined : cwd, Boolean(req.browserAccess), req.signal,
+          (detail) => req.onEvent?.({ type: "tool", tool: "Browser", detail }),
+          (url) => req.onEvent?.({ type: "tool", tool: "WebRead", detail: url }));
+      }
       const args = [
         "exec",
         ...config("approval_policy", "never"),
@@ -127,17 +129,19 @@ export class CodexAgentRunner implements AgentRunner {
         ...config("sandbox_workspace_write.writable_roots", []),
         ...config("sandbox_workspace_write.exclude_slash_tmp", true),
         ...config("sandbox_workspace_write.exclude_tmpdir_env_var", true),
-        ...config("web_search", "live"),
+        ...config("web_search", browser ? "live" : "disabled"),
         ...config("features.apps", false),
         ...config("features.browser_use", false),
         ...config("features.plugins", false),
         ...config("features.multi_agent", false),
         ...config(`projects.${JSON.stringify(cwd)}.trust_level`, "untrusted"),
         ...(req.advisoryOnly ? ["--skip-git-repo-check", ...config("features.shell_tool", false)] : []),
-        ...config(`mcp_servers.${BROWSER_SERVER}.url`, browser.url),
-        ...config(`mcp_servers.${BROWSER_SERVER}.bearer_token_env_var`, BROWSER_TOKEN_ENV),
-        ...config(`mcp_servers.${BROWSER_SERVER}.enabled_tools`, browser.names),
-        ...config(`mcp_servers.${BROWSER_SERVER}.default_tools_approval_mode`, "approve"),
+        ...(browser ? [
+          ...config(`mcp_servers.${BROWSER_SERVER}.url`, browser.url),
+          ...config(`mcp_servers.${BROWSER_SERVER}.bearer_token_env_var`, BROWSER_TOKEN_ENV),
+          ...config(`mcp_servers.${BROWSER_SERVER}.enabled_tools`, browser.names),
+          ...config(`mcp_servers.${BROWSER_SERVER}.default_tools_approval_mode`, "approve"),
+        ] : []),
         ...config("shell_environment_policy.exclude", [BROWSER_TOKEN_ENV]),
         ...(req.model ? ["--model", req.model] : []),
         ...(req.effort ? config("model_reasoning_effort", req.effort) : []),

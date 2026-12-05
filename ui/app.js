@@ -8,6 +8,7 @@ const STAGE_ROLE = {
   design: "ui-ux",
   review: "reviewer",
   "review-recheck": "reviewer",
+  "revision-repair-review": "reviewer",
   security: "security-auditor",
   "security-recheck": "security-auditor",
   e2e: "e2e-tester",
@@ -22,8 +23,14 @@ const roleLabel = (role) => ({ orchestrator: "Orchestrator", "ui-ux": "UI/UX spe
 const KIND_LABEL = { feature: "Feature", bug: "Bug fix", deps: "Dependency update" };
 const KIND_SHORT = { feature: "ship", bug: "fix", deps: "deps" };
 const DEPLOYMENT_PHASE_LABEL = { verifying: "Checking deployment", approval: "Awaiting approval", publishing: "Publishing", published: "Published", failed: "Deployment failed", cancelled: "Cancelled" };
-const DEPLOYMENT_PROVIDERS = { firebase: "Firebase Hosting", aws: "AWS", azure: "Azure", "cloud-run": "Cloud Run" };
-const DEPLOYMENT_ACTIONS = { "firebase-release": "firebase", "aws-release": "aws", "azure-release": "azure", "cloud-run-release": "cloud-run" };
+const DEPLOYMENT_PROVIDERS = {
+  firebase: "Firebase Hosting", "firebase-workflow": "Firebase Hosting + Cloud Functions",
+  aws: "AWS", azure: "Azure", "cloud-run": "Cloud Run",
+};
+const DEPLOYMENT_ACTIONS = {
+  "firebase-release": "firebase", "firebase-workflow-release": "firebase-workflow",
+  "aws-release": "aws", "azure-release": "azure", "cloud-run-release": "cloud-run",
+};
 const deploymentPending = new Set();
 
 /** The triage gate expects the project test command to fail. */
@@ -75,6 +82,7 @@ const state = {
   stopping: new Set(),
   resuming: new Set(),
   results: new Map(),
+  completionSummaries: new Map(),
   previewPending: new Set(),
   localAppPending: new Set(),
   browserPending: new Set(),
@@ -646,6 +654,7 @@ function connect() {
     if (previous?.finishedAt !== run.finishedAt) {
       state.results.delete(run.id);
       if (run.finishedAt && !run.completionRead && completionLabel(run)) notifyCompletion(run);
+      if (run.finishedAt && previous && !previous.finishedAt) finishedSummary(run);
     }
     if (previous?.publication?.pullRequestUrl !== run.publication?.pullRequestUrl) state.results.delete(run.id);
     if (previous?.verification?.checks[0]?.checkedAt !== run.verification?.checks[0]?.checkedAt) state.results.delete(run.id);
@@ -1074,8 +1083,10 @@ function renderDetail() {
 
   const result = run.id && run.finishedAt && !run.deployment && completionLabel(run) ? finishedResult(run.id) : undefined;
   const summary = runSummary(run, result);
+  const next = summary.next ?? finishedSummary(run)?.brief?.next;
   const focused = document.activeElement;
-  const disclosure = root.contains(focused) && focused.matches("details[data-disclosure] > summary") ? focused.parentElement : null;
+  const focusedInDetail = root.contains(focused) ? focused : null;
+  const disclosure = focusedInDetail?.matches("details[data-disclosure] > summary") ? focusedInDetail.parentElement : null;
   if (disclosure) state.open.set(disclosure.dataset.disclosure, disclosure.open);
   const panel = $("chat-context");
   const scroll = panel.scrollTop;
@@ -1083,13 +1094,14 @@ function renderDetail() {
     summary.action?.decisionId ? null : h("div", { class: "run-detail-brief" },
       summary.description ? h("p", { text: summary.description }) : null,
       summary.change || summary.checks ? h("p", { class: "run-detail-facts", text: [summary.change, summary.checks].filter(Boolean).join(" ") }) : null,
-      h("div", { class: "run-next-step" }, h("strong", { text: "Next step" }), h("p", { text: summary.next })),
+      next ? h("div", { class: "run-next-step" }, h("strong", { text: "Next step" }), h("p", { text: next })) : null,
     ),
     ...(run.id ? [details(`${run.id}:activity`, "Run activity", () => renderRunActivity(run)),
       details(`${run.id}:technical`, "Technical details",
         () => run.deployment ? renderDeployment(run) : renderTechnicalRun(run, result), false, "run-technical")] : []),
   );
   if (disclosure) root.querySelector(`details[data-disclosure="${CSS.escape(disclosure.dataset.disclosure)}"] > summary`)?.focus({ preventScroll: true });
+  else if (focusedInDetail?.id) root.querySelector(`#${CSS.escape(focusedInDetail.id)}`)?.focus({ preventScroll: true });
   panel.scrollTop = scroll;
 }
 
@@ -1115,7 +1127,8 @@ function openRunPanel(run, panel) {
   focus?.scrollIntoView({ block: "nearest" });
 }
 
-const stageLabel = (name) => name ? name[0].toUpperCase() + name.slice(1).replaceAll("-", " ") : "";
+const stageLabel = (name) => ({ "revision-checks": "End-to-end checks", "revision-repair-review": "Code review after repair" })[name] ??
+  (name ? name[0].toUpperCase() + name.slice(1).replaceAll("-", " ") : "");
 
 function renderRunControls(run, status, summary, result) {
   const bar = $("run-controls");
@@ -1130,7 +1143,7 @@ function renderRunControls(run, status, summary, result) {
   const latest = stopping ? "Stopping run…" : pauseRequested ? "Pause requested. Shipyard will stop before the next step." :
     !decision && activity ? runActivityLabel(activity) : "";
   const hasHandoff = Boolean(result?.handoff);
-  const canRevise = run?.status === "passed" && result?.canGiveFeedback;
+  const canRevise = result?.canGiveFeedback;
   const key = run ? JSON.stringify([run.id, run.target, run.branch, phase, latest, active, stopping, pauseRequested, pausePending, decision, hasHandoff, canRevise]) : "";
   if (bar.dataset.snapshot === key) return;
   bar.dataset.snapshot = key;
@@ -1255,22 +1268,54 @@ function finishedResult(runId) {
   return state.results.get(runId);
 }
 
+function loadCompletionSummary(run, retry = false) {
+  const { id, finishedAt } = run;
+  const pending = { finishedAt, status: "loading" };
+  state.completionSummaries.set(id, pending);
+  void api(`/api/runs/${id}/summary`, { method: "POST", body: { finishedAt, retry } })
+    .catch(() => ({ finishedAt, status: "unavailable" }))
+    .then((summary) => {
+      if (state.completionSummaries.get(id) !== pending) return;
+      state.completionSummaries.set(id, summary);
+      if (state.selected === id) schedule("detail");
+    });
+}
+
+function finishedSummary(run) {
+  if (!run?.finishedAt || !completionLabel(run)) return;
+  const local = state.completionSummaries.get(run.id);
+  const saved = run.completionSummary;
+  const currentSaved = saved?.finishedAt === run.finishedAt &&
+    (saved.playwright || !state.results.get(run.id)?.playwright);
+  if (local?.finishedAt === run.finishedAt && local.status === "loading") return local;
+  if (currentSaved && saved.status === "ready") return saved;
+  if (local?.finishedAt === run.finishedAt) return local;
+  if (currentSaved) return saved;
+  loadCompletionSummary(run);
+  return state.completionSummaries.get(run.id);
+}
+
 function runSummaryChecks(run, result) {
   if (state.verificationPending.has(run.id) || result.savedEditsCheck === "checking") return "Checks are running.";
   const savedEdits = result.handoff?.uncommittedCount > 0;
   const verification = currentRunVerification(run, result);
   const checkedEdits = Boolean(verification?.editsDigest);
   if (savedEdits && !checkedEdits) return "The saved edits still need to be checked.";
+  const latest = recordedRunChecks(run, result, verification);
+  const passed = latest.filter(gateOk).length;
+  const docker = latest.filter((gate) => gate.runner === "docker").length;
+  const skipped = latest.reduce((count, gate) => count + Number(gate.outputTail?.match(/^# skipped\s+(\d+)/m)?.[1] ?? 0), 0);
+  if (!latest.length) return "No checks recorded.";
+  const environment = docker === latest.length ? " Ran in Docker." : docker > 0 ? ` ${docker} ran in Docker.` : "";
+  return `${passed} of ${latest.length} recorded checks passed.${environment}${skipped ? ` ${skipped} tests skipped.` : ""}`;
+}
+
+function recordedRunChecks(run, result, verification = currentRunVerification(run, result)) {
   const gates = (run.stages ?? []).flatMap((stage) => stage.attempts.at(-1)?.gates ?? []);
   const latest = new Map(gates.map((gate) => [gate.command, gate]));
-  if (run.browserCheck && !savedEdits) latest.set(run.browserCheck.command, run.browserCheck);
+  if (run.browserCheck && !result.handoff?.uncommittedCount) latest.set(run.browserCheck.command, run.browserCheck);
   for (const gate of verification?.checks ?? []) latest.set(gate.command, gate);
-  const passed = [...latest.values()].filter(gateOk).length;
-  const docker = [...latest.values()].filter((gate) => gate.runner === "docker").length;
-  const skipped = [...latest.values()].reduce((count, gate) => count + Number(gate.outputTail?.match(/^# skipped\s+(\d+)/m)?.[1] ?? 0), 0);
-  if (!latest.size) return "No checks recorded.";
-  const environment = docker === latest.size ? " Ran in Docker." : docker > 0 ? ` ${docker} ran in Docker.` : "";
-  return `${passed} of ${latest.size} recorded checks passed.${environment}${skipped ? ` ${skipped} tests skipped.` : ""}`;
+  return [...latest.values()];
 }
 
 function currentRunVerification(run, result) {
@@ -1306,6 +1351,36 @@ function deliveredBrief(run) {
     const brief = clean.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? clean;
     return brief.length > 164 ? `${brief.slice(0, 161).replace(/\s+\S*$/, "")}…` : brief;
   }
+}
+
+function runRequestInSpanish(run) {
+  return /[¿¡]|\b(?:ambos|verifica|revisa|despliegue|comprobaci[oó]n|entorno)\b/i.test(`${run.request} ${run.followUp?.brief ?? ""}`);
+}
+
+function environmentRecovery(run, result) {
+  const blocker = result.checkBlocker;
+  if (!blocker) return;
+  const spanish = runRequestInSpanish(run);
+  const saved = result.handoff?.uncommittedCount;
+  const changes = saved > 0 ? (spanish ?
+    `${saved} ${saved === 1 ? "archivo" : "archivos"} con cambios guardados.` :
+    `${saved} ${saved === 1 ? "file" : "files"} with saved edits.`) : undefined;
+  const description = blocker.kind === "loopback" ?
+    spanish ? "El ejecutor denegó el arranque del servidor de pruebas en la red local." : "The check runner denied starting the test server on loopback." :
+    blocker.kind === "emulator" ? spanish ? "El emulador de Firestore se cerró antes de ejecutar las pruebas." : "The Firestore emulator exited before running the tests." :
+    spanish ? "La comprobación se detuvo al preparar las dependencias de npm." : "The check stopped while preparing npm dependencies.";
+  const next = blocker.kind === "loopback" ?
+    spanish ? "Usa un ejecutor que permita loopback y vuelve a comprobar." : "Use a check runner that supports loopback, then recheck." :
+    blocker.kind === "emulator" ? spanish ? "Revisa el registro del emulador o usa un ejecutor que pueda iniciarlo." : "Review the emulator log or use a runner that can start it." :
+    spanish ? "Prepara las dependencias con acceso al registro o una caché completa y vuelve a comprobar." :
+      "Prepare dependencies with registry access or a complete cache, then recheck.";
+  return {
+    heading: spanish ? "Comprobación bloqueada por el entorno" : "Check blocked by the environment",
+    description, next, change: changes, command: blocker.command,
+    action: result.recheckStage ? { label: spanish ? "Volver a comprobar los cambios guardados" : "Recheck saved edits", command: "Check saved edits" } : undefined,
+    detailsLabel: spanish ? "Ver detalles de la comprobación" : "View check details",
+    reportLabel: spanish ? "Ver síntesis del run" : "View run summary",
+  };
 }
 
 function deploymentNextStep(run, result) {
@@ -1363,10 +1438,13 @@ function runSummary(run, result) {
     return { heading: "Waiting for your input", next, action: { label, decisionId: item.id } };
   }
   if (run.deployment) {
-    const { phase, review, workflowReview, workflowRun } = run.deployment;
+    const { phase, review, workflowReview, workflowRun, firebasePromotion } = run.deployment;
+    const firebaseStage = firebasePromotion?.qaRun ? "production" : "QA";
     if (phase === "approval") return {
-      heading: "Deployment needs approval", next: "Review the destination and commit before deploying.",
-      action: review || workflowReview ? { label: "Review deployment", decisionId: deploymentDecisionId(run.id) } : undefined,
+      heading: firebasePromotion ? `Firebase ${firebaseStage} needs approval` : "Deployment needs approval",
+      next: "Review the destination and commit before deploying.",
+      action: review || workflowReview ? { label: firebasePromotion ? `Review ${firebaseStage} deployment` : "Review deployment",
+        decisionId: deploymentDecisionId(run.id) } : undefined,
     };
     const reviewBranch = run.deployment.branchSource && !run.deployment.dispatchStarted ?
       { label: "Review the current branch", reviewBranch: true } : undefined;
@@ -1375,17 +1453,26 @@ function runSummary(run, result) {
     if (phase === "published") {
       const href = run.firebaseRelease?.url ?? run.deployment.workflowRun?.url;
       const action = /^https:\/\//i.test(href ?? "") ? { label: run.firebaseRelease ? "Open live site" : "View deployment on GitHub", href } : undefined;
-      return workflowReview ? { heading: "Deployment workflow passed", next: "GitHub confirmed the workflow result. Open it to review the rollout.", action } :
+      return workflowReview ? { heading: firebasePromotion ? "Firebase deployed to QA and production" : "Deployment workflow passed",
+        next: firebasePromotion ? "Both environments passed verification for the same commit." : "GitHub confirmed the workflow result. Open it to review the rollout.", action } :
         { heading: "Deployment complete", next: "The reviewed deployment finished successfully.", action };
     }
     if (phase === "publishing" && /^https:\/\/github\.com\//i.test(workflowRun?.url ?? "")) return {
-      heading: workflowRun.status === "queued" ? "Deployment queued" : "Deployment workflow running",
+      heading: firebasePromotion ? `Firebase ${firebaseStage} ${workflowRun.status === "queued" ? "queued" : "deploying"}` :
+        workflowRun.status === "queued" ? "Deployment queued" : "Deployment workflow running",
       description: `${DEPLOYMENT_PROVIDERS[run.deployment.provider]} · ${workflowReview?.environment ?? "GitHub Actions"}`,
       action: { label: "View GitHub Actions progress", href: workflowRun.url },
     };
-    if (phase === "failed" || phase === "cancelled") return { heading: DEPLOYMENT_PHASE_LABEL[phase],
-      description: run.error?.slice(0, 320), action: reviewBranch ?? (/^https:\/\/github\.com\//i.test(workflowRun?.url ?? "")
-        ? { label: "View GitHub Actions run", href: workflowRun.url } : undefined) };
+    if (phase === "failed" || phase === "cancelled") {
+      const workflowUrl = /^https:\/\/github\.com\//i.test(workflowRun?.url ?? "") ? workflowRun.url : undefined;
+      const recheck = phase === "failed" && workflowReview && workflowUrl;
+      return {
+        heading: firebasePromotion && phase === "failed" ? `Firebase ${firebaseStage} deployment failed` : DEPLOYMENT_PHASE_LABEL[phase],
+        description: run.error?.slice(0, 320),
+        ...(recheck ? { workflowUrl, action: { label: "Check GitHub Actions again", recheckDeployment: true } } :
+          { action: reviewBranch ?? (workflowUrl ? { label: "View GitHub Actions run", href: workflowUrl } : undefined) }),
+      };
+    }
     return { heading: DEPLOYMENT_PHASE_LABEL[phase] ?? "Deployment in progress", next: "Shipyard will ask in chat if it needs your input." };
   }
   if (status === "starting" || status === "running") {
@@ -1420,7 +1507,7 @@ function runSummary(run, result) {
   const offer = (label, command, next) => ({ ...summary, next, action: { label, command } });
   if (result.budgetPause) return offer("Review budget", "Increase budget", "Review a new budget before continuing.");
   const finalReview = run.stages.at(-1);
-  if (status === "failed" && finalReview?.name === "review-recheck" && finalReview.status === "failed") {
+  if (status === "failed" && finalReview?.status === "failed" && ["review-recheck", "revision-repair-review"].includes(finalReview.name)) {
     const finding = finalReview.attempts.at(-1)?.output?.findings?.find(({ severity }) => severity === "blocker" || severity === "major");
     return {
       ...summary, heading: "Code review needs attention",
@@ -1430,11 +1517,17 @@ function runSummary(run, result) {
     };
   }
   if (state.verificationPending.has(run.id) || result.savedEditsCheck === "checking") {
-    return { ...summary, next: "Shipyard will show the result when the checks finish." };
+    return { ...summary, hidePreviousSummary: true, next: "Shipyard will show the result when the checks finish." };
   }
   if (result.recheckStage && result.savedEditsCheck === "passed") {
-    return offer("Continue run", "Continue this run", "The saved edits passed their checks. You can continue.");
+    return {
+      ...offer("Continue run", "Continue this run", "Continue this run to save the verified changes."),
+      heading: "Saved edits verified",
+      hidePreviousSummary: true,
+    };
   }
+  const environment = environmentRecovery(run, result);
+  if (environment) return { ...environment, environment: true };
   if (result.canResumeProjectCheck || !run.cleanedUp && ["stopped", "interrupted"].includes(status)) {
     if (run.stages.at(-1)?.pendingDockerCheck) return {
       ...offer("Resume run", "Resume run", "Shipyard will recheck the saved edits and continue the run."),
@@ -1469,9 +1562,7 @@ function runSummary(run, result) {
     message.role === "user" && message.runId === run.id && !message.bundle && isDeployCommand(normalizeRunCommand(message.content ?? "")));
   const deploymentStep = publishing && deploymentNextStep(run, result);
   if (deploymentStep) return { ...summary, ...deploymentStep };
-  if (status === "passed" && committed === 0 && !saved) {
-    return { ...summary, next: "Tell Shipyard what you’d like to change." };
-  }
+  if (status === "passed" && committed === 0 && !saved) return summary;
   if (status === "passed" && workflowOnly(result)) {
     const href = githubChecksUrl(result);
     if (href) return { ...summary, next: "Review the GitHub workflow results before merging.", action: { label: "Open GitHub checks", href } };
@@ -1491,8 +1582,10 @@ function runSummary(run, result) {
   }
   if (status === "passed" && result.localApp?.starting) return { ...summary, next: "The local app is starting." };
   if (status === "passed" && saved) return { ...summary, next: "Review the saved edits before sharing this version." };
-  return { ...summary, next: status === "passed" ? "Review the changed files or request a revision." : "Open Run details to see where the run stopped.",
-    action: status === "passed" && result.handoff ? { label: "View changes", panel: "changes" } : undefined };
+  return { ...summary,
+    next: status === "passed" && committed > 0 ? "Review the changes saved to this branch." : undefined,
+    action: status === "passed" ? committed > 0 ? { label: "View changes", panel: "changes" } : undefined :
+      { label: "Open run details", reviewChanges: true } };
 }
 
 function placeChatRunUpdate(region, runId) {
@@ -1502,10 +1595,59 @@ function placeChatRunUpdate(region, runId) {
   if (next !== region) messages.insertBefore(region, next);
 }
 
-function renderChatRunUpdate(run, summary) {
+function runActionTakesPriority(run, action) {
+  return action && !["changes", "checks"].includes(action.panel) &&
+    !["Open local preview", "Open local app"].includes(action.command) && run.deployment?.phase !== "published";
+}
+
+function renderPlaywrightResult(run, { passed, passedOnRetry, skipped, retriedTests }) {
+  const spanish = runRequestInSpanish(run);
+  const results = spanish ? [
+    `${passed} ${passed === 1 ? "aprobada al primer intento" : "aprobadas al primer intento"}`,
+    passedOnRetry ? `${passedOnRetry} ${passedOnRetry === 1 ? "aprobada al reintentar" : "aprobadas al reintentar"}` : null,
+    skipped ? `${skipped} ${skipped === 1 ? "omitida" : "omitidas"}` : null,
+  ] : [
+    `${passed} passed on the first attempt`,
+    passedOnRetry ? `${passedOnRetry} passed on retry` : null,
+    skipped ? `${skipped} skipped` : null,
+  ];
+  return h("div", { class: "chat-run-facts" },
+    h("p", { text: [playwrightCoverage(run) ?? "Playwright", ...results.filter(Boolean)].join(" · ") }),
+    retriedTests.length ? h("ul", { "aria-label": spanish ? "Pruebas aprobadas al reintentar" : "Tests that passed on retry" },
+      retriedTests.map((title) => h("li", { text: title }))) : null,
+  );
+}
+
+function playwrightCoverage(run) {
+  const count = run.playwrightSpecs?.length;
+  if (!count) return;
+  return runRequestInSpanish(run) ? `Playwright parcial (${count} ${count === 1 ? "archivo" : "archivos"})` :
+    `Focused Playwright (${count} ${count === 1 ? "file" : "files"})`;
+}
+
+function renderChatRunUpdate(run, summary, result) {
   const region = $("chat-run-update");
   placeChatRunUpdate(region, chat.runId);
-  const key = summary ? JSON.stringify([chat.runId, summary]) : "";
+  const synthesis = summary && !summary.hidePreviousSummary && !result?.loading ? finishedSummary(run) : undefined;
+  const playwright = result?.playwright ?? synthesis?.playwright;
+  const brief = synthesis?.brief;
+  const action = summary?.action;
+  const proposed = (summary?.environment ? [] : brief?.actions ?? []).filter(({ kind }) => {
+    if (kind === "revision") return result?.canGiveFeedback && state.feedbackReusesBranch;
+    if (kind === "changes") return result?.handoff?.fileCount > 0 || result?.handoff?.uncommittedCount > 0;
+    if (kind === "checks") return Boolean(result?.handoff);
+    if (kind === "finish") return !run.archivedAt && (run.deployment?.phase === "published" ||
+      run.status === "passed" && result?.handoff?.uncommittedCount === 0 && !result.latestRevisionId &&
+      (!synthesis.head || synthesis.head === result.handoff.head) &&
+      !state.verificationPending.has(run.id) && recordedRunChecks(run, result).every(gateOk));
+    return false;
+  });
+  const visibleAction = action?.decisionId || proposed.some(({ kind }) => kind === action?.panel) ? undefined : action;
+  const primarySystemAction = runActionTakesPriority(run, visibleAction);
+  const fallbackRevision = synthesis && !summary.environment && (!brief || (!proposed.length && !visibleAction)) &&
+    result?.canGiveFeedback && state.feedbackReusesBranch;
+  const fallbackDetails = synthesis && !summary.detailsLabel && !proposed.length && !visibleAction && !fallbackRevision && Boolean(result?.handoff);
+  const key = summary ? JSON.stringify([chat.runId, summary, synthesis, playwright, proposed, fallbackRevision, fallbackDetails, Boolean(run?.archivedAt)]) : "";
   if (region.dataset.snapshot === key) return;
   region.dataset.snapshot = key;
   const focus = region.contains(document.activeElement);
@@ -1513,27 +1655,58 @@ function renderChatRunUpdate(run, summary) {
   const following = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 64;
   region.hidden = !summary;
   region.classList.toggle("is-complete", Boolean(run?.finishedAt && run.status === "passed"));
-  const action = summary?.action;
+  const systemClass = primarySystemAction || !proposed.length ? "btn btn-primary btn-sm" : "btn btn-sm";
+  const systemButton = visibleAction?.href ? h("a", { class: systemClass,
+    href: visibleAction.href, target: "_blank", rel: "noopener noreferrer", text: visibleAction.label }) :
+    visibleAction ? chatButton(visibleAction.label, () => useRunUpdateAction(run, visibleAction), { class: systemClass }) : null;
+  const suggestions = proposed.map((option, index) => chatButton(option.label, () => {
+    if (chat.runId !== run.id) return;
+    if (option.kind === "revision") return openFeedback(run, option.request);
+    if (option.kind === "finish") return archiveRun(run.id, true, run.finishedAt);
+    return openRunPanel(run, option.kind);
+  }, { class: !primarySystemAction && index === 0 ? "btn btn-primary btn-sm" : "btn btn-sm" }));
+  const buttons = [
+    ...(primarySystemAction ? [systemButton, ...suggestions] : [...suggestions, systemButton]),
+    summary?.workflowUrl ? h("a", { class: "btn btn-sm", href: summary.workflowUrl,
+      target: "_blank", rel: "noopener noreferrer", text: "View GitHub Actions run" }) : null,
+    summary?.reviewFeedback ? chatButton("Fix review findings", () => openFeedback(run, summary.reviewFeedback)) : null,
+    summary?.checkDetails || summary?.detailsLabel ? chatButton(summary.detailsLabel ?? "View check details", () => openRunPanel(run, "checks")) : null,
+    fallbackRevision && !summary.reviewFeedback ? chatButton("Request changes", () => openFeedback(run)) : null,
+    fallbackDetails ? chatButton("Open run details", () => useRunUpdateAction(run, { reviewChanges: true })) : null,
+    synthesis?.status === "unavailable" ? chatButton("Retry summary", () => {
+      if (state.completionSummaries.get(run.id)?.status !== "loading") {
+        loadCompletionSummary(run, true);
+        schedule("detail");
+      }
+    }) : null,
+  ].filter(Boolean);
   region.replaceChildren(...(summary ? [
     h("h2", { text: summary.heading, tabindex: "-1" }),
-    summary.description ? h("p", { text: summary.description }) : null,
+    summary.environment ? h("p", {}, h("code", { text: summary.command }), " · ", summary.description) :
+      brief?.summary ? h("p", {}, mdInline(brief.summary)) : summary.description ? h("p", { text: summary.description }) : null,
+    !summary.environment && brief?.summary && run.status !== "passed" && summary.description && summary.description !== brief.summary ?
+      h("p", { class: "chat-run-facts", text: summary.description }) : null,
     summary.diagnostic ? h("p", { class: "chat-run-facts", text: summary.diagnostic }) : null,
     summary.change || summary.checks ? h("p", { class: "chat-run-facts", text: [summary.change, summary.checks].filter(Boolean).join(" ") }) : null,
-    summary.next ? h("p", { class: "chat-run-next", text: summary.next }) : null,
+    playwright ? renderPlaywrightResult(run, playwright) : run?.playwrightSpecs?.length ?
+      h("p", { class: "chat-run-facts", text: playwrightCoverage(run) }) : null,
+    summary.next && (!brief || primarySystemAction) ? h("p", { class: "chat-run-next", text: summary.next }) : null,
+    !summary.environment && brief?.next ? h("p", { class: "chat-run-recommendation" }, mdInline(brief.next)) : null,
+    synthesis?.status === "loading" ? h("p", { class: "chat-run-next", role: "status", text: "Preparing the summary and next steps…" }) : null,
+    synthesis?.status === "unavailable" ? h("p", { class: "chat-run-next", text: "The provider couldn’t prepare a summary." }) : null,
+    synthesis?.status === "budget" ? h("p", { class: "chat-run-next", text: "The run’s remaining budget does not cover a summary." }) : null,
     summary.elapsedSince ? h("p", { class: "chat-run-facts", "data-check-started": summary.elapsedSince,
       text: checkElapsed(summary.elapsedSince) }) : null,
-    action?.href ? h("a", { class: "btn btn-primary btn-sm", href: action.href, target: "_blank", rel: "noopener noreferrer", text: action.label }) :
-      action && !action.decisionId ? chatButton(action.label, () => useRunUpdateAction(run, action),
-        { class: "btn btn-primary btn-sm" }) : null,
-    summary.reviewFeedback ? chatButton("Fix review findings", () => openFeedback(run, summary.reviewFeedback)) : null,
-    summary.checkDetails ? chatButton("View check details", () => openRunPanel(run, "checks")) : null,
+    buttons.length ? h("div", { class: "chat-run-actions" }, buttons) : null,
+    summary.environment && brief?.summary ? details(`${run.id}:environment-summary`, summary.reportLabel, h("p", {}, mdInline(brief.summary))) : null,
   ].filter(Boolean) : []));
   if (focus) region.querySelector("h2")?.focus({ preventScroll: true });
-  if (summary && following && region === region.parentElement.lastElementChild) region.scrollIntoView({ block: "nearest" });
+  if (summary && following) thread.scrollTop = thread.scrollHeight;
 }
 
 async function useRunUpdateAction(run, action) {
   if (run.id !== chat.runId) return;
+  if (action.recheckDeployment) return updateDeploymentRun(run.id, "recheck");
   if (action.reviewBranch) {
     void askChat(run.deployment.branchSource.branch === "main" ? "Deploy main" : "Deploy the default branch", run.id);
     return;
@@ -1704,6 +1877,7 @@ function recoveryHandoff(run, result, checking) {
   const stage = run.stages.findLast((entry) => entry.status === "failed" || entry.status === "stopped");
   const attempt = stage?.attempts.findLast((entry) => !entry.interrupted);
   const ready = result.savedEditsCheck === "passed";
+  const environment = !checking && !ready && environmentRecovery(run, result);
   const canFix = result.canFixRevision && !ready;
   const autoRepair = stage?.autoRepair;
   const recentFailure = result.savedEditsCheck === "failed" ? run.verification?.checks.find((gate) => !gateOk(gate)) : undefined;
@@ -1714,13 +1888,14 @@ function recoveryHandoff(run, result, checking) {
   const saved = result.handoff?.uncommittedCount;
   const olderDashboard = !state.acceptsAttachments && saved && failure && !result.recheckStage;
   return h("section", { class: `run-recovery${ready ? " is-ready" : ""}`, "aria-label": "Next step" },
-    h("h2", { id: "run-handoff", tabindex: "-1", text: checking ? "Checking your saved edits" : ready ? "Checks passed. Ready to continue." :
+    h("h2", { id: "run-handoff", tabindex: "-1", text: environment ? environment.heading : checking ? "Checking your saved edits" : ready ? "Checks passed. Ready to continue." :
       result.canPrepareBranch ? "This revision needs a Git change" : autoRepair ? "The repair couldn’t finish" : recentFailure ? "A check still needs a fix" : "The run paused after a failure" }),
     !checking && !ready && (failure || run.error) ? h("p", { class: "recovery-reason" },
       failure ? h("strong", { text: `${failure.command} ${failure.timedOut ? "timed out" : "failed"}` }) : null,
-      run.error || hint ? h("span", { text: run.error || hint }) : null) : null,
+      environment || run.error || hint ? h("span", { text: environment?.description ?? run.error ?? hint }) : null) : null,
     h("p", { role: "status", text: checking ? "Shipyard is running the checks. No action is needed right now." :
       result.loading ? "Loading your available actions…" : ready ? `You can review the edits or continue. Continuing commits them after a final check and resumes any remaining stages with ${providerLabel(run.provider)}.` :
+      environment ? environment.next :
       result.canPrepareBranch ? "Review a new branch name and combine the existing commits. Shipyard will verify the project before creating the branch." :
       result.canResumeProjectCheck ? "The test sandbox stopped the run. Resume from the saved worktree to retry with the available sandbox." :
       olderDashboard ? "This tab is connected to an older Shipyard server. Open the current dashboard to recover this revision." :
@@ -1805,7 +1980,8 @@ function renderHandoff(run, result, checks) {
       inspections.length ? details(`${run.id}:browser-inspections`, "Agent browser inspections", h("ul", {}, inspections.map((label) => h("li", { text: label })))) : null,
       github ? h("div", {}, h("p", { class: "field-help", text: info?.head ? `GitHub checks for ${info.head.slice(0, 8)}` : "GitHub checks" }),
         h("a", { class: "btn btn-sm", href: github, target: "_blank", rel: "noopener noreferrer", text: "Open GitHub checks" })) : null,
-      result.recheckStage && stale && !state.verificationPending.has(run.id) ?
+      result.recheckStage && (stale || result.savedEditsCheck === "failed") &&
+        result.savedEditsCheck !== "checking" && !state.verificationPending.has(run.id) ?
         chatButton("Check saved edits", () => useRunUpdateAction(run, { command: "Check saved edits" })) : null,
     ),
     h("section", { class: "handoff-panel" },
@@ -1944,14 +2120,19 @@ function renderPipeline(run, assignments) {
     return crew.has(name);
   };
   const orchestrated = run.followUp?.orchestrated;
-  const names = orchestrated ? ["orchestrate", ...assignments.map(({ role }) => role)] : executionOrder(PIPELINE_ORDER.filter(show), reviewsOverlap(run));
-  const conditional = { repair: "only if E2E fails", revise: "only if review asks for changes", "review-recheck": "after corrections", "security-recheck": "only if review fixes change the code", harden: "only if the audit requires fixes" };
+  const revisionStages = ["review-recheck", "revision-checks", "repair", "revision-repair-review"].filter((name) =>
+    done.has(name) || (run.followUp?.checksAfterReview && running && assignments.length > 0 &&
+      (name === "review-recheck" || name === "revision-checks")));
+  const names = orchestrated ? ["orchestrate", ...assignments.map(({ role }) => role), ...revisionStages] : executionOrder(PIPELINE_ORDER.filter(show), reviewsOverlap(run));
+  const conditional = { repair: "only if E2E fails", revise: "only if review asks for changes", "review-recheck": "after corrections", "revision-checks": "after code review approves", "security-recheck": "only if review fixes change the code", harden: "only if the audit requires fixes" };
 
   names.forEach((name, i) => {
     const stage = done.get(name);
     const status = stage ? stageStatus(run, stage) : "planned";
-    const role = roleLabel(stage?.role ?? (orchestrated && name !== "orchestrate" ? name : stageRole(name, run)));
-    const sub = stage
+    const checksOnly = name === "revision-checks";
+    const role = checksOnly ? stageLabel(name) : roleLabel(stage?.role ?? (orchestrated && !revisionStages.includes(name) && name !== "orchestrate" ? name : stageRole(name, run)));
+    const title = revisionStages.includes(name) ? stageLabel(name) : orchestrated ? role : name;
+    const sub = stage && checksOnly ? (status === "running" ? "Running the configured tests" : "Configured tests") : stage
       ? `${role} · ${stage.attempts.length} attempt${stage.attempts.length === 1 ? "" : "s"} · ${stageUsage(run, stage)}`
       : conditional[name] ?? (running ? `${role} · waiting to start` : `${role} · didn't run`);
     if (i > 0) nodes.push(name === "security" && names[i - 1] === "review" && reviewsOverlap(run) ?
@@ -1960,7 +2141,7 @@ function renderPipeline(run, assignments) {
       h(
         "div",
         { class: `stage-node${stage ? "" : " planned"}` },
-        h("span", { class: "stage-name" }, h("span", { class: `stage-icon s-${status}`, "aria-hidden": "true", text: stageGlyph(status) }), orchestrated ? role : name),
+        h("span", { class: "stage-name" }, h("span", { class: `stage-icon s-${status}`, "aria-hidden": "true", text: stageGlyph(status) }), title),
         h("span", { class: "stage-sub", text: stage ? `${STATUS_LABEL[status] ?? status} · ${sub}` : sub }),
       ),
     );
@@ -1995,7 +2176,7 @@ function renderLane(run, stage, events) {
       "header",
       { class: "lane-head" },
       avatar(stage.repairRole ?? stage.role),
-      h("div", { class: "lane-title" }, h("strong", { text: roleLabel(stage.repairRole ?? stage.role) }), h("span", { text: `${stage.name} stage` })),
+      h("div", { class: "lane-title" }, h("strong", { text: stage.name === "revision-checks" ? stageLabel(stage.name) : roleLabel(stage.repairRole ?? stage.role) }), h("span", { text: `${stageLabel(stage.name)} stage` })),
       h(
         "div",
         { class: "lane-stats" },
@@ -2436,7 +2617,7 @@ function checkpointBody(item, send) {
   const c = item.checkpoint;
   const accessBlocked = checkpointAccessBlocked(item);
   const run = state.runs.get(item.runId);
-  const codeReview = c.stage === "review" || c.stage === "review-recheck";
+  const codeReview = ["review", "review-recheck", "revision-repair-review"].includes(c.stage);
   const readOnly = codeReview || ["plan", "security", "security-recheck", "cloud-release"].includes(c.stage);
   const title =
     accessBlocked ? "Worktree access blocked" :
@@ -2526,7 +2707,7 @@ function checkpointBody(item, send) {
         "button",
         { type: "button", class: "btn btn-primary btn-sm", onclick: () => send({ kind: "checkpoint", action: "continue" }) },
         c.outcome === "passed" ? ({ plan: "Approve the plan", triage: "Approve expected behavior" }[c.stage] ?? "Approve") :
-          c.stage === "review-recheck" ? "Keep run blocked" :
+          ["review-recheck", "revision-repair-review"].includes(c.stage) ? "Keep run blocked" :
             ["review", "security", "security-recheck"].includes(c.stage) ? "Send findings to the implementer" : "Send failure to the implementer",
       ),
     );
@@ -2856,6 +3037,75 @@ function setCell(input, notApplicable) {
   input.parentElement.classList.toggle("na", notApplicable);
 }
 
+const playwrightPlanKey = ({ target, request, provider, runId }) => JSON.stringify([target, request.trim(), provider, runId]);
+const hasFocusedPlaywright = (name) => state.targets.some((target) => target.name === name && target.focusedPlaywright);
+
+function selectedPlaywrightSpecs(choice, context) {
+  if (choice.mode !== "focused" || !hasFocusedPlaywright(context.target)) return;
+  if (choice.busy) throw new Error("Wait for the focused test plan before starting.");
+  if (choice.plan?.key !== playwrightPlanKey(context)) throw new Error("Review a focused test plan or choose the full suite.");
+  return choice.plan.files;
+}
+
+function renderPlaywrightChoice(choice, context, refresh, disabled = false) {
+  const input = context();
+  if (!hasFocusedPlaywright(input.target)) return null;
+  const key = playwrightPlanKey(input);
+  const plan = choice.plan?.key === key ? choice.plan : null;
+  const focused = choice.mode === "focused";
+  const mode = h("select", { "aria-label": "Playwright coverage", disabled: disabled || choice.busy,
+    onchange: ({ target }) => { choice.mode = target.value; refresh(); } },
+  h("option", { value: "full", text: "Full suite", selected: !focused }),
+  h("option", { value: "focused", text: "Focused suite with AI", selected: focused }));
+  const analyze = async () => {
+    const request = context();
+    if (choice.busy) return;
+    choice.error = "";
+    if (!request.request.trim()) {
+      choice.error = "Describe the change before asking for a test plan.";
+      refresh();
+      return;
+    }
+    choice.busy = true;
+    refresh();
+    try {
+      const proposal = await api("/api/playwright-plan", { method: "POST", body: {
+        ...request, ...(plan ? { previous: plan.files, feedback: choice.feedback } : {}),
+      } });
+      if (playwrightPlanKey(context()) === key) {
+        choice.plan = { ...proposal, key };
+        choice.feedback = "";
+      }
+    } catch (error) {
+      choice.error = error.message;
+    } finally {
+      choice.busy = false;
+      refresh();
+    }
+  };
+  return h("fieldset", { class: "field" }, h("legend", { class: "field-label" }, "Playwright coverage"), mode,
+    focused ? [
+      plan ? h("div", { class: "field-help", role: "status" }, h("strong", { text: `${plan.files.length} test ${plan.files.length === 1 ? "file" : "files"} selected` }),
+        h("p", { text: plan.reason })) : h("p", { class: "field-help", text: "Let the crew choose tests for this change. Review its coverage before starting." }),
+      plan ? h("label", { class: "field" }, h("span", { class: "field-label" }, "Request an adjustment"),
+        h("textarea", { rows: 2, maxlength: 2000, disabled: disabled || choice.busy,
+          placeholder: "Include the workout history and the Spanish version",
+          oninput: ({ target }) => { choice.feedback = target.value; } }, choice.feedback ?? "")) : null,
+      chatButton(choice.busy ? "Analyzing tests…" : plan ? "Update test plan" : "Suggest test coverage", analyze,
+        { disabled: disabled || choice.busy }),
+      choice.error ? h("p", { class: "form-error", role: "alert", text: choice.error }) : null,
+    ] : null);
+}
+
+let newRunPlaywright = { mode: "full" };
+const newRunPlaywrightContext = () => ({ target: $("nr-target").value, request: $("nr-request").value, provider: $("nr-provider").value });
+function renderNewRunPlaywright() {
+  const region = $("nr-playwright");
+  const control = crewState().on.e2e ? renderPlaywrightChoice(newRunPlaywright, newRunPlaywrightContext, renderNewRunPlaywright) : null;
+  region.replaceChildren(...(control ? [control] : []));
+  region.hidden = !control;
+}
+
 function fillTargets(selected) {
   const select = $("nr-target");
   const keep = selected ?? select.value;
@@ -2872,6 +3122,7 @@ function openNewRun(selected, proposal = null) {
   const dialog = $("new-run-dialog");
   if (!dialog.open) {
     chat.proposal = proposal;
+    newRunPlaywright = { mode: "full" };
     reviewChatFiles("nr-chat-files", proposal?.bundles);
     $("nr-parallel").checked = true;
   }
@@ -2895,6 +3146,7 @@ function openNewRun(selected, proposal = null) {
   applyKind(form.querySelector('input[name="kind"]:checked')?.value ?? "feature");
   $("demo-note").hidden = !state.config?.demo;
   $("nr-error").hidden = true;
+  renderNewRunPlaywright();
   if (!dialog.open) dialog.showModal();
   $("nr-request").focus();
 }
@@ -3146,11 +3398,13 @@ function wireNewRun() {
   form.addEventListener("change", (e) => {
     if (e.target.name !== "kind") return;
     applyKind(e.target.value);
+    renderNewRunPlaywright();
   });
   $("nr-provider").addEventListener("change", (event) => {
     const provider = event.target.value;
     const prefs = loadPrefs();
     fillProviderOptions(provider, prefs.provider === provider ? prefs : {});
+    renderNewRunPlaywright();
   });
   $("nr-cancel").addEventListener("click", () => { if (!$("nr-submit").disabled) dialog.close(); });
   dialog.addEventListener("close", () => {
@@ -3161,12 +3415,16 @@ function wireNewRun() {
     form.querySelector('input[name="kind"][value="feature"]').checked = true;
   });
   dialog.addEventListener("cancel", (e) => { if ($("nr-submit").disabled) e.preventDefault(); });
-  $("nr-crew").addEventListener("change", updateCrew);
+  $("nr-crew").addEventListener("change", () => { updateCrew(); renderNewRunPlaywright(); });
+  $("nr-request").addEventListener("input", () => {
+    if (newRunPlaywright.plan || newRunPlaywright.error) renderNewRunPlaywright();
+  });
   $("nr-target").addEventListener("change", () => {
     const target = state.targets.find((t) => t.name === $("nr-target").value);
     $("nr-target-path").textContent = target?.path ?? "";
     $("nr-browser").checked = Boolean(target?.browserAccess);
     updateCrew();
+    renderNewRunPlaywright();
   });
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -3203,6 +3461,7 @@ function wireNewRun() {
     });
     submit.disabled = true;
     try {
+      if (on.e2e) body.playwrightSpecs = selectedPlaywrightSpecs(newRunPlaywright, newRunPlaywrightContext());
       body.attachments = await readAttachments($("nr-attachments"));
       body.chatAttachmentIds = chatFileIds("nr-chat-files");
       const { id } = await api("/api/runs", { method: "POST", body });
@@ -3306,7 +3565,7 @@ function runCommands(run, result = {}) {
           stage ? `The last step was ${stageLabel(stage)}.` : ""].filter(Boolean).join(" ");
       add("resume", "Resume run", () => resumeRun(id), hint);
     }
-    if (result.canFixRevision && result.savedEditsCheck !== "passed") add("repair", "Retry repair", () => resumeRun(id, "fix"));
+    if (result.canFixRevision && !result.checkBlocker && result.savedEditsCheck !== "passed") add("repair", "Retry repair", () => resumeRun(id, "fix"));
     if (result.recheckStage && result.savedEditsCheck === "passed") add("continue", "Continue this run", () => resumeRun(id, "recheck"));
   }
   if (!state.verificationPending.has(id)) {
@@ -3487,7 +3746,9 @@ function submitRunCommand(text) {
     $("chat-status").textContent = "";
     appendChat({ role: "user", content: text, runId: run.id });
     const summary = runSummary(run, result);
-    appendChat({ role: "assistant", runId: run.id, content: [`${summary.heading}.`, summary.next ?? summary.description].filter(Boolean).join(" ") });
+    const synthesis = finishedSummary(run)?.brief;
+    const next = (runActionTakesPriority(run, summary.action) ? summary.next : synthesis?.next) ?? summary.next ?? summary.description;
+    appendChat({ role: "assistant", runId: run.id, content: [`${summary.heading}.`, next].filter(Boolean).join(" ") });
     return true;
   }
   if (chat.runAction?.busy) {
@@ -3535,6 +3796,7 @@ function forgetRun(id) {
   state.lastActivity.delete(id);
   state.stageActivity.delete(id);
   state.results.delete(id);
+  state.completionSummaries.delete(id);
   state.starting.delete(id);
   if (state.selected === id) void select(null);
   schedule("runs", "detail");
@@ -3564,9 +3826,9 @@ async function stopRun(id) {
   }
 }
 
-async function archiveRun(id, archived) {
+async function archiveRun(id, archived, finishedAt) {
   try {
-    const { run } = await api(`/api/runs/${id}`, { method: "PATCH", body: { archived } });
+    const { run } = await api(`/api/runs/${id}`, { method: "PATCH", body: { archived, finishedAt } });
     state.runs.set(id, run);
     if (state.selected === id) void select(null);
     schedule("runs", "detail");
@@ -3726,6 +3988,7 @@ async function openFeedback(run, message = "", bundles = [], proposalMessageId) 
 function prepareRevision(run, message, files, bundles, { fromChat = false, proposalMessageId } = {}) {
   chat.revisionMode = null;
   chat.revisionDraft = { runId: run.id, message, files, bundles, fromChat, proposalMessageId,
+    playwright: { mode: "full" },
     provider: run.provider ?? "claude", browserAccess: Boolean(run.browserAccess ??
       state.targets.find((target) => target.name === run.target)?.browserAccess) };
   renderChatControls();
@@ -3744,7 +4007,7 @@ function renderRevisionDraft() {
   }
   const run = state.runs.get(draft.runId);
   const provider = h("select", { "aria-label": "Revision provider", disabled: draft.busy,
-    onchange: ({ target }) => { draft.provider = target.value; } }, (state.chatProviders ?? ["claude"]).map((choice) =>
+    onchange: ({ target }) => { draft.provider = target.value; renderRevisionDraft(); } }, (state.chatProviders ?? ["claude"]).map((choice) =>
     h("option", { value: choice, text: providerLabel(choice), selected: choice === draft.provider })));
   const browser = h("input", { type: "checkbox", checked: draft.browserAccess, disabled: draft.busy,
     onchange: ({ target }) => { draft.browserAccess = target.checked; } });
@@ -3764,6 +4027,7 @@ function renderRevisionDraft() {
     details(`revision-settings:${draft.runId}`, "Revision settings",
       h("div", { class: "chat-revision-settings" }, h("label", {}, "Provider ", provider),
         h("label", {}, browser, " Allow local browser access")), false, "chat-past-options"),
+    renderPlaywrightChoice(draft.playwright, () => ({ target: run?.target, request: draft.message, provider: draft.provider, runId: draft.runId }), renderRevisionDraft, draft.busy),
     ...(draft.error ? [h("p", { class: "form-error", role: "alert", text: draft.error })] : []),
     h("div", { class: "actions" }, start,
       chatButton("Edit request", () => {
@@ -3788,6 +4052,8 @@ async function startRevision(draft) {
   try {
     const { id } = await api(`/api/runs/${draft.runId}/feedback`, { method: "POST", body: {
       message: draft.message, provider: draft.provider, browserAccess: draft.browserAccess,
+      playwrightSpecs: selectedPlaywrightSpecs(draft.playwright, { target: state.runs.get(draft.runId)?.target,
+        request: draft.message, provider: draft.provider, runId: draft.runId }),
       attachments: await readAttachments(draft.files), chatAttachmentIds: draft.bundles.map(({ id }) => id),
     } });
     const source = state.runs.get(draft.runId);
@@ -4398,8 +4664,30 @@ function runAnswerControls(runId, answer, question, ask, messageId) {
 
 function branchDeploymentControls({ source, providers, spanish }) {
   return h("div", { class: "actions" }, providers.filter((provider) => provider !== "firebase" && Object.hasOwn(DEPLOYMENT_PROVIDERS, provider)).map((provider) =>
-    chatButton(`${spanish ? "Revisar despliegue a" : "Review deployment to"} ${DEPLOYMENT_PROVIDERS[provider]}`,
+    chatButton(provider === "firebase-workflow" ? spanish ? "Revisar Firebase de QA a producción" : "Review Firebase QA → production" :
+      `${spanish ? "Revisar despliegue a" : "Review deployment to"} ${DEPLOYMENT_PROVIDERS[provider]}`,
       () => startBranchDeployment(source, provider), { class: "btn btn-primary btn-sm" })));
+}
+
+async function reviewFirebaseBranch() {
+  const button = $("chat-deploy-firebase");
+  if (button.disabled || !chat.target) return;
+  const originChat = chat.id;
+  const target = chat.target;
+  button.disabled = true;
+  try {
+    const reply = await api("/api/chat", { method: "POST", body: { target,
+      messages: [{ role: "user", content: "Deploy the default branch to Firebase" }],
+    } });
+    if (chat.id !== originChat || chat.target !== target) return;
+    const deployment = reply.runAnswer?.branchDeployment;
+    if (deployment?.providers.includes("firebase-workflow")) return await startBranchDeployment(deployment.source, "firebase-workflow");
+    appendChat({ role: "assistant", content: reply.text, answer: reply.runAnswer });
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function startBranchDeployment(source, provider) {
@@ -4450,7 +4738,8 @@ async function updateDeploymentRun(runId, action, provider, review) {
 function deploymentFactList(run, facts, checks) {
   const scope = run.deployment.provider === "firebase" ?
     [["Firebase project", facts.project], ["Hosting site", facts.site], ["Account", facts.account]] :
-    [["GitHub repository", new URL(facts.repository).pathname.slice(1)], ["Workflow", facts.workflow], ["Environment", facts.environment]];
+    [["GitHub repository", new URL(facts.repository).pathname.slice(1)], ["Workflow", facts.workflow], ["Environment", facts.environment],
+      ...(facts.project ? [["Firebase project", facts.project]] : [])];
   return h("dl", { class: "run-result-facts" }, [
     ["Branch", facts.branch], ["Commit", facts.head.slice(0, 12), facts.head], ...scope,
     ...(checks?.length ? [["Passed checks", checks.join(", ")]] : []),
@@ -4462,17 +4751,23 @@ function deploymentFactList(run, facts, checks) {
 function deploymentApprovalCard(run, review, busy) {
   const deployment = run.deployment;
   const provider = DEPLOYMENT_PROVIDERS[deployment.provider];
+  const promotion = deployment.firebasePromotion;
+  const qa = promotion?.qaRun;
   return h("article", { class: "card chat-decision-card", "data-id": deploymentDecisionId(run.id),
     "aria-label": "Deployment approval", tabindex: "-1" },
   h("header", { class: "card-head" },
-    h("span", { class: "kind kind-checkpoint", text: "Deployment approval" }),
+    h("span", { class: "kind kind-checkpoint", text: promotion ? qa ? "Production approval" : "QA approval" : "Deployment approval" }),
     h("span", { class: "card-from", text: provider })),
   h("div", { class: "card-body" },
-    h("p", { text: deployment.provider === "firebase" ? "Approval publishes this commit to the live hosting site." :
+    h("p", { text: promotion ? qa ? "QA verified this commit. Approve it for production." :
+      `Approve Hosting and Cloud Functions for QA. Production (${promotion.production.project}) becomes available after QA verification.` :
+      deployment.provider === "firebase" ? "Approval publishes this commit to the live hosting site." :
       "Approval starts this GitHub Actions workflow for the reviewed commit and environment." }),
     deploymentFactList(run, review, review.checks),
+    qa && /^https:\/\/github\.com\//i.test(qa.url) ? h("a", { href: qa.url, target: "_blank", rel: "noopener noreferrer", text: "View verified QA run" }) : null,
     h("div", { class: "actions" },
-      chatButton("Approve and deploy", () => updateDeploymentRun(run.id, "deploy", deployment.provider, review),
+      chatButton(promotion ? qa ? "Approve production deployment" : "Approve QA deployment" : "Approve and deploy",
+        () => updateDeploymentRun(run.id, "deploy", deployment.provider, review),
         { class: "btn btn-primary btn-sm", disabled: busy }),
       !deployment.dispatchStarted ? chatButton("Cancel deployment", () => updateDeploymentRun(run.id, "cancel"), { disabled: busy }) : null),
   ));
@@ -4517,6 +4812,7 @@ function renderDeployment(run) {
           { class: "link", disabled: busy }) : null,
         workflow ? link("View GitHub Actions run", workflow.url) : usesWorkflow && facts ?
           link("View GitHub workflow", `${facts.repository}/actions/workflows/${encodeURIComponent(facts.workflow)}`) : null,
+        link("View verified QA run", deployment.firebasePromotion?.qaRun?.url),
         link("Open live site", facts?.url), link("View merged PR", deployment.pullRequest),
         state.runs.has(deployment.sourceRunId) ? h("a", { href: `#run/${deployment.sourceRunId}`, text: "Open source run" }) : null,
       ),
@@ -4872,6 +5168,7 @@ function renderChatControls() {
   }
   target.value = state.targets.some(({ name }) => name === chat.target) ? chat.target : "";
   $("chat-add-repo").hidden = !state.config?.canAddTargets;
+  $("chat-deploy-firebase").hidden = Boolean(state.config?.demo || !state.config?.targets?.[chat.target]?.deployments?.firebase);
   const providers = state.chatProviders ?? ["claude"];
   for (const option of $("chat-provider").options) option.disabled = !providers.includes(option.value);
   $("chat-provider-field").hidden = providers.length < 2;
@@ -4914,7 +5211,7 @@ function renderChatControls() {
   const result = run?.finishedAt && !run.deployment && completionLabel(run) ? finishedResult(run.id) : null;
   const summary = run ? runSummary(run, result) : null;
   renderRunControls(run, status, summary, result);
-  renderChatRunUpdate(run, summary?.action?.decisionId ? null : summary);
+  renderChatRunUpdate(run, summary?.action?.decisionId ? null : summary, result);
   const expanded = state.runDetailsOpen;
   const contextKey = JSON.stringify([runId, title, request, run?.target, status, stages, expanded]);
   if (chat.contextKey !== contextKey) {
@@ -5045,9 +5342,42 @@ function renderChatFailure({ failure, runId, provider }) {
   );
 }
 
+function renderWorkoutAvatarPreview(locale) {
+  const spanish = locale === "es";
+  const title = spanish ? "Vista previa del avatar" : "Avatar preview";
+  const play = spanish ? "Reproducir animación" : "Play animation";
+  const pause = spanish ? "Pausar animación" : "Pause animation";
+  const forearm = h("span", { class: "workout-avatar-forearm" }, h("span", { class: "workout-avatar-weight" }));
+  let animation;
+  const button = chatButton(play, () => {
+    if (animation?.playState === "running") {
+      animation.pause();
+      button.textContent = play;
+      return;
+    }
+    if (animation) animation.play();
+    else animation = forearm.animate([
+      { transform: "rotate(32deg)", offset: 0 },
+      { transform: "rotate(-76deg)", offset: .45 },
+      { transform: "rotate(-76deg)", offset: .55 },
+      { transform: "rotate(32deg)", offset: 1 },
+    ], { duration: 2200, iterations: Infinity, easing: "ease-in-out" });
+    button.textContent = pause;
+  });
+  return h("figure", { class: "chat-avatar-preview", "aria-label": title },
+    h("figcaption", { text: title }),
+    h("div", { class: "workout-avatar-scene", role: "img",
+      "aria-label": spanish ? "Robot levantando una mancuerna" : "Robot lifting a dumbbell" },
+      h("div", { class: "workout-avatar-robot", "aria-hidden": "true" },
+        h("span", { class: "workout-avatar-head" }),
+        h("span", { class: "workout-avatar-body" }),
+        h("span", { class: "workout-avatar-arm" }), forearm)),
+    button);
+}
+
 function renderChatMessage(message, launched) {
   if (message.failure) return renderChatFailure(message);
-  const { id, role, content, runId, options, provider, answer, question, steer, repoActions, bundle, bundles, revision, web } = message;
+  const { id, role, content, runId, options, provider, answer, question, steer, repoActions, bundle, bundles, revision, web, preview } = message;
   if (chatRunStarted(message)) return h("div", { class: "chat-run-event", "data-run-id": runId },
     h("button", { type: "button", class: "link", text: content,
       onclick: () => state.runs.has(runId) || state.starting.has(runId) ? select(runId) : toast("This run is no longer available", true) }));
@@ -5057,6 +5387,7 @@ function renderChatMessage(message, launched) {
   return h("article", { class: `chat-message chat-${role}` },
     h("strong", { class: "chat-byline", text: role === "user" ? "You" : "Shipyard" }),
     role === "user" ? h("p", { class: "chat-text", text: content }) : md(content, "chat-text"),
+    role === "assistant" && preview?.kind === "workout-avatar" ? renderWorkoutAvatarPreview(preview.locale) : null,
     bundle ? h("div", { class: "chat-files" }, bundle.files.map((name) => h("span", { class: "chat-file", text: name }))) : null,
     sources.length ? h("section", { "aria-label": "Web sources" },
       details(`chat:${id}:sources`, `${webLabel} · ${sources.length} ${sources.length === 1 ? "source" : "sources"}`,
@@ -5191,7 +5522,7 @@ async function askChat(text, runId = chat.runId, selectedProvider, { runQuestion
       throw Object.assign(new Error("The chat reply was unreadable."), { code: "provider-response" });
     }
     const reply = { content: result.text, options: inRun ? [] : result.options, repoActions: result.repoActions, provider, bundles, runId: scope,
-      web: result.web, answer: result.runAnswer, question: text, steer: inRun && state.active.has(runId),
+      web: result.web, preview: result.preview, answer: result.runAnswer, question: text, steer: inRun && state.active.has(runId),
       revision: Boolean(run?.finishedAt && !run.deployment && !result.runAnswer) };
     if (chat.pending === pending) {
       appendChat({ role: "assistant", ...reply });
@@ -5260,10 +5591,12 @@ function wireChat() {
       return;
     }
     chat.target = target.value;
+    renderChatControls();
     saveChat();
   });
   $("chat-provider").addEventListener("change", (event) => { chat.provider = event.target.value; saveChat(); });
   $("chat-add-repo").addEventListener("click", () => openAddRepo(selectChatTarget));
+  $("chat-deploy-firebase").addEventListener("click", () => void reviewFirebaseBranch());
   const picker = $("chat-attachment-input");
   const composer = $("chat-form");
   $("chat-attach").addEventListener("click", () => picker.click());

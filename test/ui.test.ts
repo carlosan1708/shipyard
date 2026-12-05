@@ -56,6 +56,54 @@ const imageAttachment = (name: string) => ({
 const e2e: Step = (req) =>
   writeFiles(req.cwd, { "e2e/add.e2e.test.js": 'import { test } from "node:test";\nimport assert from "node:assert/strict";\nimport { add } from "../src/add.js";\ntest("e2e", () => assert.equal(add(2, 2), 4));\n' });
 
+test("focused Playwright suggestions use existing specs and apply natural-language adjustments", async () => {
+  const repo = await makeTargetRepo();
+  const config = parseConfig({ runsDir: tempDir(), targets: {
+    app: { path: repo, test: "npm test", e2e: "npm run check",
+      focusedPlaywright: { directory: "e2e", command: "npm run e2e --" } },
+  } }, repo);
+  const smoke = "e2e/smoke.e2e.test.js";
+  const history = "e2e/workout-history.spec.ts";
+  writeFiles(repo, { [history]: "", "e2e/fixture.ts": "", "outside.spec.ts": "" });
+  const requestText = "Cambia la tarjeta de puntos";
+  const feedback = "Incluye el historial de entrenamientos";
+  const runner = new FakeRunner([
+    (req) => {
+      assert.equal(req.advisoryOnly, "offline");
+      assert.deepEqual(JSON.parse(req.prompt).candidates.sort(), [smoke, history]);
+      assert.equal(JSON.parse(req.prompt).request, requestText);
+      return { structured: { files: [smoke], reason: "Cubre la tarjeta de puntos." } };
+    },
+    (req) => {
+      assert.deepEqual(JSON.parse(req.prompt).previous, [smoke]);
+      assert.equal(JSON.parse(req.prompt).feedback, feedback);
+      return { structured: { files: [smoke, history], reason: "Cubre los puntos y el historial." } };
+    },
+    () => ({ structured: { files: ["e2e/missing.spec.ts"], reason: "Missing" } }),
+  ]);
+  const manager = new RunManager({ config, roles: loadRoles(), runner, codexRunner: runner });
+  const server = await startUiServer({ manager, config });
+  const headers = { "x-shipyard-token": server.token };
+  const body = { target: "app", request: requestText, provider: "codex" };
+  const plan = (data: object) => request(server.port, "/api/playwright-plan", { method: "POST", headers, body: data });
+  try {
+    const first = await plan(body);
+    assert.equal(first.status, 200, first.body);
+    assert.deepEqual(JSON.parse(first.body), { files: [smoke], reason: "Cubre la tarjeta de puntos." });
+    const revised = await plan({ ...body, provider: "claude", previous: [smoke], feedback });
+    assert.equal(revised.status, 200, revised.body);
+    assert.deepEqual(JSON.parse(revised.body).files, [smoke, history]);
+    assert.equal((await plan(body)).status, 400);
+    const invalidRun = await request(server.port, "/api/runs", { method: "POST", headers, body: {
+      ...body, kind: "feature", playwrightSpecs: ["e2e/../outside.spec.ts"],
+    } });
+    assert.equal(invalidRun.status, 400, invalidRun.body);
+    assert.deepEqual(manager.store.list(), []);
+  } finally {
+    await Promise.all([manager.shutdown(), server.close()]);
+  }
+});
+
 test("Shipyard chat uses the selected provider and validates suggestions without starting a run", async () => {
   const dir = tempDir("sy-chat-");
   const config = parseConfig({ runsDir: "runs", targets: {
@@ -112,6 +160,117 @@ test("Shipyard chat uses the selected provider and validates suggestions without
     const scoped = await post({ messages, runId: id, target: "api", provider: "claude" });
     assert.equal(scoped.status, 200, scoped.body);
     assert.equal(JSON.parse(scoped.body).text, "The original request is API pagination.");
+  } finally {
+    await Promise.all([manager.shutdown(), server.close()]);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Shipyard chat returns a viewable avatar preview alongside an independent proposal", async () => {
+  const dir = tempDir("sy-chat-preview-");
+  const config = parseConfig({ runsDir: "runs", targets: { app: { path: ".", test: "npm test" } } }, dir);
+  const option = { title: "Habilitar acceso con usuario y PIN", detail: "Revisa la propuesta de acceso.",
+    request: "Habilitar acceso con usuario y PIN.", target: "app", kind: "feature", crew: ["security"] };
+  const previews = [{ kind: "workout-avatar", locale: "es" }, { kind: "html", locale: "en" }];
+  const respond = (preview: unknown): Step => () => ({ structured: { text: "Aquí tienes la vista previa.", options: [option], preview } });
+  const manager = new RunManager({ config, roles: loadRoles(), runner: new FakeRunner(previews.map(respond)), codexRunner: new FakeRunner([respond(previews[0])]) });
+  const server = await startUiServer({ manager, config });
+  const send = async (provider: "claude" | "codex") => {
+    const response = await request(server.port, "/api/chat", { method: "POST", headers: { "x-shipyard-token": server.token },
+      body: { provider, target: "app", messages: [{ role: "user", content: "Usuario y PIN, y el avatar con mancuerna ¿podrías mostrármelo antes?" }] } });
+    assert.equal(response.status, 200, response.body);
+    return JSON.parse(response.body);
+  };
+  try {
+    for (const provider of ["claude", "codex"] as const) {
+      const reply = await send(provider);
+      assert.deepEqual(reply.preview, previews[0]);
+      assert.deepEqual(reply.options, [option]);
+    }
+    assert.equal((await send("claude")).preview, undefined);
+    assert.deepEqual(manager.store.list(), []);
+  } finally {
+    await Promise.all([manager.shutdown(), server.close()]);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("finished runs save a grounded summary through their provider without starting suggested work", { timeout: 25_000 }, async () => {
+  const repo = await makeTargetRepo();
+  const dir = tempDir("sy-run-summary-");
+  const config = parseConfig({ runsDir: "runs", worktreeRoot: "worktrees",
+    targets: { api: { path: repo, test: "npm test" } } }, dir);
+  const playwrightResult = { passed: 12, passedOnRetry: 1, skipped: 2, retriedTests: ["restores a workout"] };
+  const complete: Step = (req) => {
+    assert.equal(req.role.name, "run-summary");
+    assert.equal(req.advisoryOnly, "offline");
+    assert.equal(req.lane, "none");
+    assert.ok(req.outputSchema);
+    const evidence = JSON.parse(req.prompt);
+    assert.equal(evidence.request, "Corrige la suma");
+    assert.equal(evidence.changes.savedCount, 0);
+    assert.deepEqual(evidence.changes.files, ["src/add.js", "test/add.test.js"]);
+    assert.equal(evidence.checksApplyToCurrentVersion, true);
+    assert.ok(evidence.checks.some((check: { passed: boolean }) => check.passed));
+    assert.deepEqual(evidence.playwright, playwrightResult);
+    assert.ok(evidence.availableActions.includes("finish"));
+    return { structured: { summary: "La suma vuelve a funcionar.", next: "Puedes cerrar este run.",
+      actions: [{ kind: "finish", label: "Finalizar y archivar", request: "" }] } };
+  };
+  const claude = new FakeRunner([fix, complete]);
+  const codex = new FakeRunner([fix, complete, () => ({ ok: false }), (req) => {
+    const evidence = JSON.parse(req.prompt);
+    assert.equal(evidence.status, "failed");
+    assert.equal(evidence.availableActions.includes("finish"), false);
+    return { structured: { summary: "La última comprobación falló.", next: "Consulta las comprobaciones.",
+      actions: [{ kind: "finish", label: "Finalizar", request: "" }, { kind: "checks", label: "Ver comprobaciones", request: "" }] } };
+  }]);
+  const manager = new RunManager({ config, roles: loadRoles(), runner: claude, codexRunner: codex });
+  const server = await startUiServer({ manager, config });
+  const headers = { "x-shipyard-token": server.token };
+  const post = (id: string, finishedAt: string, retry = false) =>
+    request(server.port, `/api/runs/${id}/summary`, { method: "POST", headers, body: { finishedAt, retry } });
+  try {
+    for (const provider of ["claude", "codex"] as const) {
+      const id = manager.start({ provider, target: "api", kind: "feature", request: "Corrige la suma", checkpoints: [], crew: [] });
+      const run = (await manager.whenDone(id))!;
+      assert.equal(run.status, "passed");
+      const finishedAt = run.finishedAt!;
+      run.stages.at(-1)!.attempts.at(-1)!.gates.push({
+        command: "npx playwright test", code: 0, timedOut: false, durationMs: 1000,
+        outputTail: "  1 flaky\n    [chromium] › e2e/history.spec.ts:12:1 › restores a workout\n  2 skipped\n  12 passed (1.0s)",
+      });
+      run.completionSummary = { finishedAt, status: "ready", brief: {
+        summary: "No browser result was recorded.", next: "Run the browser suite.", actions: [],
+      } };
+      manager.store.save(run);
+      assert.equal((await post(id, "old")).status, 400);
+      const responses = await Promise.all([post(id, finishedAt), post(id, finishedAt)]);
+      for (const response of responses) {
+        assert.equal(response.status, 200, response.body);
+        assert.equal(JSON.parse(response.body).brief.summary, "La suma vuelve a funcionar.");
+        assert.deepEqual(JSON.parse(response.body).playwright, playwrightResult);
+        assert.deepEqual(JSON.parse(response.body).brief.actions, [{ kind: "finish", label: "Finalizar y archivar" }]);
+      }
+      assert.deepEqual(manager.store.get(id)?.completionSummary, JSON.parse(responses[0]!.body));
+      assert.equal((provider === "claude" ? claude : codex).calls.length, 2);
+      assert.equal(manager.store.get(id)?.archivedAt, undefined);
+      assert.deepEqual(manager.activeRunIds(), []);
+
+      if (provider === "codex") {
+        const failedAt = new Date(Date.parse(finishedAt) + 1000).toISOString();
+        run.finishedAt = failedAt;
+        run.status = "failed";
+        manager.store.save(run);
+        assert.equal((await post(id, finishedAt)).status, 400);
+        assert.equal(JSON.parse((await post(id, failedAt)).body).status, "unavailable");
+        assert.equal(JSON.parse((await post(id, failedAt)).body).status, "unavailable");
+        assert.equal(codex.calls.length, 3);
+        assert.deepEqual(JSON.parse((await post(id, failedAt, true)).body).brief.actions,
+          [{ kind: "checks", label: "Ver comprobaciones" }]);
+        assert.equal(codex.calls.length, 4);
+      }
+    }
   } finally {
     await Promise.all([manager.shutdown(), server.close()]);
     rmSync(dir, { recursive: true, force: true });
@@ -1888,6 +2047,7 @@ jobs:
   for (const provider of providers) {
     writeFiles(repo, { [`.github/workflows/${provider}.yml`]: workflow });
   }
+  writeFiles(repo, { "firebase.json": JSON.stringify({ hosting: { public: "dist" }, functions: { source: "functions" } }) });
   const head = (await commitAll(repo, "Configure deployment"))!;
   await git(["remote", "add", "origin", `${repository}.git`], repo);
   const sourceId = manager.start({ target: "t0", kind: "feature", request: "Update code", crew: [], checkpoints: [] });
@@ -1929,6 +2089,15 @@ else if (endpoint.endsWith("/dispatches") && args.includes("POST")) {
     const unconfigured = await question("Deploy to Azure.");
     assert.equal(unconfigured.review, undefined);
     assert.match(unconfigured.details.join(" "), /Configure the Azure workflow/);
+    const firebase = await request(server.port, "/api/chat", {
+      method: "POST", headers: { "x-shipyard-token": server.token },
+      body: { target: "t0", messages: [{ role: "user", content: "Despliega la rama principal" }] },
+    });
+    assert.equal(firebase.status, 200, firebase.body);
+    const firebaseAnswer = JSON.parse(firebase.body).runAnswer;
+    assert.match(firebaseAnswer.details.join(" "), /Firebase Hosting y Cloud Functions/);
+    assert.ok(firebaseAnswer.details[0].includes(head.slice(0, 12)));
+    assert.equal(firebaseAnswer.branchDeployment, undefined);
     target.deployments = { aws: { workflow: "aws.yml", environment: "aws-prod" }, azure: { workflow: "azure.yml", environment: "azure-prod" } };
     const branchRequest = await request(server.port, "/api/chat", {
       method: "POST", headers: { "x-shipyard-token": server.token }, body: {
@@ -2021,6 +2190,154 @@ else if (endpoint.endsWith("/dispatches") && args.includes("POST")) {
     if (originalPath === undefined) delete process.env.PATH;
     else process.env.PATH = originalPath;
     await Promise.all([manager.shutdown(), restarted?.shutdown(), server.close()]);
+  }
+});
+
+test("Firebase promotion requires successful QA release steps and a second approval for the same commit", { timeout: 45_000 }, async () => {
+  const { git } = await import("../src/exec.ts");
+  const { manager, config, runner } = await makeManager([]);
+  const target = config.targets.t0!;
+  target.deployments = { firebase: { workflow: "deploy-firebase.yml",
+    qa: { environment: "firebase-qa", project: "test-firebase-qa" },
+    production: { environment: "firebase-production", project: "test-firebase-prod" },
+  } };
+  const head = await git(["rev-parse", "HEAD"], target.path);
+  const repository = "https://github.com/example/firebase-release";
+  await git(["remote", "add", "origin", `${repository}.git`], target.path);
+  const workflow = `run-name: "Firebase \${{ inputs.environment }} | \${{ inputs.firebase_project }} | \${{ inputs.commit_sha }}"
+on:
+  workflow_dispatch:
+    inputs:
+      commit_sha: {type: string, required: true}
+      environment: {type: environment, required: true}
+      firebase_project: {type: string, required: true}
+      qa_run_id: {type: string, required: false}
+jobs:
+  deploy:
+    name: Firebase release
+    if: \${{ github.sha == inputs.commit_sha }}
+    environment: \${{ inputs.environment }}
+    steps:
+      - name: Validate candidate
+        run: npm test
+      - name: Publish Firebase
+        run: firebase deploy
+      - name: Verify Firebase
+        run: npm run verify
+`;
+  const tmp = tempDir("sy-firebase-promotion-");
+  const dispatchLog = join(tmp, "dispatches");
+  writeTestExecutable(tmp, "gh", `const fs = require("node:fs");
+const args = process.argv.slice(2);
+const endpoint = args[3];
+const head = ${JSON.stringify(head)};
+const log = ${JSON.stringify(dispatchLog)};
+if (args.includes(".default_branch")) console.log("master");
+else if (args.includes(".object.sha")) console.log(head);
+else if (endpoint.includes("/contents/.github/workflows/")) console.log(${JSON.stringify(workflow)});
+else if (endpoint.includes("/environments/")) console.log(endpoint.split("/").at(-1));
+else if (endpoint.endsWith("/actions/workflows/deploy-firebase.yml")) console.log("42");
+else if (endpoint.endsWith("/dispatches") && args.includes("POST")) {
+  fs.appendFileSync(log, JSON.stringify(args) + "\\n");
+  console.log(JSON.stringify({ workflow_run_id: 100 + fs.readFileSync(log, "utf8").trim().split("\\n").length }));
+} else if (endpoint.includes("/attempts/")) {
+  const names = ["Validate candidate", "Publish Firebase", "Verify Firebase"];
+  console.log(JSON.stringify([{ name: "Firebase release", conclusion: "success", steps: names.map(name =>
+    ({ name, conclusion: endpoint.includes("/101/") && name === "Verify Firebase" ? "skipped" : "success" })) }]));
+} else if (endpoint.includes("/actions/runs/")) {
+  const id = Number(endpoint.split("/").at(-1));
+  const index = id - 101;
+  const args = JSON.parse(fs.readFileSync(log, "utf8").trim().split("\\n")[index]);
+  const environment = args.find(arg => arg.startsWith("inputs[environment]=")).split("=").at(-1);
+  const project = args.find(arg => arg.startsWith("inputs[firebase_project]=")).split("=").at(-1);
+  const firstStatus = log + "-status-" + id;
+  if (id === 102 && !fs.existsSync(firstStatus)) {
+    fs.writeFileSync(firstStatus, "seen");
+    console.log(JSON.stringify({ head_sha: head, head_branch: "master", workflow_id: 42, event: "workflow_dispatch",
+      status: "queued", display_title: "Shipyard Firebase release" }));
+    process.exit(0);
+  }
+  console.log(JSON.stringify({ head_sha: head, head_branch: "master", workflow_id: 42, event: "workflow_dispatch",
+    status: "completed", run_attempt: 1, conclusion: "success", display_title: id === 101 && fs.existsSync(log + "-wrong-title") ?
+      "Shipyard Firebase release" : "Firebase " + environment + " | " + project + " | " + head }));
+} else process.exit(1);
+`);
+  const originalPath = process.env.PATH;
+  process.env.PATH = testPath(tmp, originalPath);
+  const server = await startUiServer({ manager, config });
+  const headers = { "x-shipyard-token": server.token };
+  const post = (path: string, body: object) => request(server.port, path, { method: "POST", headers, body });
+  const approve = (id: string, token: string) => post(`/api/runs/${id}/deployment`, { action: "deploy", confirm: true, token });
+  const waitFor = async (id: string, phase: string) => {
+    for (let attempt = 0; attempt < 600; attempt++) {
+      const saved = manager.store.get(id);
+      if (saved?.deployment?.phase === phase) return saved;
+      if (saved?.deployment?.phase === "failed" && phase === "approval") {
+        throw new Error(saved.error ?? "Firebase deployment failed before approval");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`Firebase deployment never reached ${phase}: ${manager.store.get(id)?.error ?? ""}`);
+  };
+  try {
+    const chat = await post("/api/chat", { target: "t0", messages: [{ role: "user", content: "Despliega la rama principal en Firebase" }] });
+    const { source, providers } = JSON.parse(chat.body).runAnswer.branchDeployment;
+    assert.deepEqual(providers, ["firebase-workflow"]);
+    assert.equal(source.head, head);
+    const startQA = async () => {
+      const started = await post("/api/deployments/branch", { source, provider: "firebase-workflow" });
+      assert.equal(started.status, 202, started.body);
+      const id = JSON.parse(started.body).run.id as string;
+      const waiting = await waitFor(id, "approval");
+      const review = waiting.deployment!.workflowReview!;
+      assert.equal(review.project, "test-firebase-qa");
+      assert.equal(review.environment, "firebase-qa");
+      // The task releases the branch claim after saving the review.
+      await manager.whenDone(id);
+      assert.equal((await approve(id, review.token)).status, 200);
+      return { id, token: review.token };
+    };
+    const skipped = await startQA();
+    const failed = await waitFor(skipped.id, "failed");
+    assert.match(failed.error ?? "", /verification did not succeed/);
+    assert.equal(failed.deployment?.firebasePromotion?.qaRun, undefined);
+    assert.equal((await approve(skipped.id, skipped.token)).status, 400);
+    writeFileSync(`${dispatchLog}-wrong-title`, "true");
+    const recheck = await post(`/api/runs/${skipped.id}/deployment`, { action: "recheck" });
+    assert.equal(recheck.status, 200, recheck.body);
+    assert.equal(JSON.parse(recheck.body).run.deployment.workflowRun.id, 101);
+    assert.match((await waitFor(skipped.id, "failed")).error ?? "", /reviewed Firebase destination did not match/);
+    assert.equal(readFileSync(dispatchLog, "utf8").trim().split("\n").length, 1);
+
+    const qa = await startQA();
+    const ready = await waitFor(qa.id, "approval");
+    const promotion = ready.deployment!.firebasePromotion!;
+    const production = ready.deployment!.workflowReview!;
+    assert.equal(promotion.qaRun?.id, 102);
+    assert.equal(ready.finishedAt, undefined);
+    assert.equal(production.project, "test-firebase-prod");
+    assert.equal(production.environment, "firebase-production");
+    assert.equal(production.head, head);
+    assert.notEqual(production.token, qa.token);
+    assert.equal((await approve(qa.id, qa.token)).status, 400);
+    assert.equal(readFileSync(dispatchLog, "utf8").trim().split("\n").length, 2);
+
+    assert.equal((await approve(qa.id, production.token)).status, 200);
+    const complete = await waitFor(qa.id, "published");
+    assert.equal(complete.status, "passed");
+    assert.equal(complete.deployment?.workflowRun?.id, 103);
+    assert.equal(complete.deployment?.firebasePromotion?.qaRun?.id, 102);
+    const requests = readFileSync(dispatchLog, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
+    assert.ok(requests.every((args) => args.includes(`inputs[commit_sha]=${head}`)));
+    assert.ok(requests[1]?.includes("inputs[firebase_project]=test-firebase-qa"));
+    assert.ok(requests[2]?.includes("inputs[firebase_project]=test-firebase-prod"));
+    assert.ok(requests[2]?.includes("inputs[qa_run_id]=102"));
+    assert.deepEqual((runner as FakeRunner).calls, []);
+  } finally {
+    await Promise.all([manager.shutdown(), server.close()]);
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    rmSync(tmp, { recursive: true, force: true });
   }
 });
 
@@ -2298,7 +2615,29 @@ test("a blocked code review can be fixed on the same branch and requires a fresh
     const revision = await manager.whenDone(revisionId);
     assert.equal(revision?.status, "passed", revision?.error ?? "revision did not pass");
     assert.equal(revision?.branch, source.branch);
-    assert.equal(revision?.stages.at(-1)?.name, "review-recheck");
+    assert.deepEqual(revision?.stages.slice(-2).map(({ name }) => name), ["review-recheck", "revision-checks"]);
+    assert.equal(revision?.stages.at(-1)?.attempts.at(-1)?.gates[0]?.code, 0);
+  } finally {
+    await manager.shutdown();
+  }
+});
+
+test("a failed E2E run with committed changes can be revised on the same branch", { timeout: 30_000 }, async () => {
+  const { manager } = await makeManager([
+    fix,
+    (req) => writeFiles(req.cwd, { "e2e/add.e2e.test.js": "throw Error('Fix the expectation');\n" }),
+    () => ({ structured: { assignments: [{ role: "backend", task: "Fix the expectation." }] } }),
+    e2e,
+  ]);
+  try {
+    const id = manager.start({ target: "t0", kind: "feature", request: "Add numbers", crew: ["e2e"], checkpoints: [] });
+    const original = (await manager.whenDone(id))!;
+    assert.equal(original.status, "failed");
+    assert.equal((await manager.result(id)).canGiveFeedback, true);
+    const revisionId = await manager.startFollowUp(id, { message: "Correct the E2E test." });
+    const revision = await manager.whenDone(revisionId);
+    assert.equal(revision?.status, "passed");
+    assert.equal(revision?.branch, original.branch);
   } finally {
     await manager.shutdown();
   }
@@ -2496,12 +2835,22 @@ if (!html.includes('${metric}%')) {
       assert.equal(await git(["rev-parse", "HEAD"], failed.worktree), failed.baseSha);
 
       writeFiles(failed.worktree, { [checkPath]: e2eCheck(18) });
+      const status = provider === "claude" ? "stopped" : "failed";
+      manager.store.save({ ...rechecked!, status });
       assert.equal((await manager.result(id)).savedEditsCheck, "unchecked");
       assert.equal((await verify()).status, 200);
       assert.equal((await manager.result(id)).savedEditsCheck, "passed");
-      assert.equal(manager.store.get(id)?.status, "failed");
+      assert.equal(manager.store.get(id)?.status, status);
       assert.equal(runner.calls.length, callsBeforeRecheck);
       assert.equal(await git(["rev-parse", "HEAD"], failed.worktree), failed.baseSha);
+      const gateStarts = () => manager.store.events(id).filter(({ type, stage, command }) =>
+        type === "gate_start" && stage === "frontend" && command === target.e2e).length;
+      const attemptsBeforeContinue = gateStarts();
+      const editedAfterVerification = provider === "codex";
+      if (editedAfterVerification) {
+        writeFiles(failed.worktree, { [checkPath]: `${e2eCheck(18)}\n// Edited after verification.\n` });
+        assert.equal((await manager.result(id)).savedEditsCheck, "unchecked");
+      }
       assert.equal((await recheck()).status, 202);
       const recovered = await manager.whenDone(id);
       assert.ok(recovered && recovered.status === "passed", recovered?.error ?? "Recheck did not complete");
@@ -2511,6 +2860,7 @@ if (!html.includes('${metric}%')) {
       assert.deepEqual(recovered.stages.map(({ name, status }) => [name, status]), [
         ["orchestrate", "passed"], ["frontend", "passed"], ["docs-writer", "passed"],
       ]);
+      assert.equal(gateStarts(), attemptsBeforeContinue + (editedAfterVerification ? 1 : 0));
       assert.equal(runner.calls.length, callsBeforeRecheck + 1);
       assert.equal((await manager.result(id)).recheckStage, undefined);
       assert.match(await git(["show", `HEAD:${checkPath}`], failed.worktree), /18%/);

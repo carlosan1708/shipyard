@@ -26,6 +26,27 @@ Agent shells run with external networking disabled, including shell `git fetch` 
 
 macOS project checks that honor `CHROME_PATH` can use Shipyard’s launcher for an installed Chrome or Chromium. The launcher runs the browser with the gate’s existing Seatbelt profile because macOS rejects Chrome’s nested sandbox. An explicit host `CHROME_PATH` takes precedence.
 
+Native macOS project checks default Java to IPv4 sockets so emulators bound to `127.0.0.1` can start inside the network sandbox. An explicit `java.net.preferIPv4Stack` setting in `JAVA_TOOL_OPTIONS` takes precedence.
+
+Set `checkTimeoutMs` on a target when its project checks need longer than the default ten minutes. The limit applies separately to each check during a run and when verifying a run from the dashboard.
+
+### Playwright coverage
+
+When a target configures `focusedPlaywright`, **New run** and **Review revision** offer **Full suite** and **Focused suite with AI**. The full suite is the default. For focused coverage, Shipyard uses the request and existing test files to propose a plan. Review the coverage summary and file count, or describe a coverage change and ask Shipyard to update the plan. Shipyard keeps the approved scope when resuming the run, shows it in the result, and runs the target's regular `test` command as usual. Verification for publishing still uses the full configured checks.
+
+```yaml
+targets:
+  web-app:
+    path: ./web-app
+    test: npm test
+    e2e: npm run test:e2e
+    focusedPlaywright:
+      directory: e2e
+      command: npm run test:e2e --
+```
+
+Shipyard appends Playwright file filters to `focusedPlaywright.command`. Include any setup and other project checks from the full `e2e` command that focused runs still need.
+
 ### Project checks in Docker
 
 Set `checksDocker` on a target to run its configured `test` and `e2e` commands in Linux containers, including when Shipyard verifies a branch for publication. The dashboard checks Docker when it opens and offers to start Docker Desktop when available. The project checks require a Linux Docker engine and an image with `/bin/sh` and the project's tools. Choose an image with the matching browser installed if your `e2e` command needs one.
@@ -181,6 +202,30 @@ Shipyard uses the local GitHub CLI session to review and dispatch the workflow. 
 
 For a supported static Firebase site, Shipyard verifies the GitHub default-branch commit, checks the signed-in Firebase account and site, and runs the configured project checks before approval. **Check live deployment** compares supported Firebase Hosting files or shows a recorded Cloud Run revision and its traffic status at creation.
 
+### Firebase Hosting and Cloud Functions
+
+Configure the repository's release workflow and two distinct GitHub Actions environments and Firebase projects. In a new chat, choose the repository and select **Deploy Firebase**. Shipyard resolves the default-branch commit, verifies the workflow and both destinations, and asks for QA approval.
+
+```yaml
+targets:
+  example:
+    path: ~/Documents/GitHub/example
+    test: npm test
+    deployments:
+      firebase:
+        workflow: deploy-firebase.yml
+        qa:
+          environment: firebase-qa
+          project: example-firebase-qa
+        production:
+          environment: firebase-production
+          project: example-firebase-prod
+```
+
+The workflow uses the commit and environment contract above, a required string input named `firebase_project`, and an optional string input named `qa_run_id` that Shipyard fills when promoting. Set its run name to `Firebase ${{ inputs.environment }} | ${{ inputs.firebase_project }} | ${{ inputs.commit_sha }}`. It must use an environment-bound job named **Firebase release** with required steps **Validate candidate**, **Publish Firebase**, and **Verify Firebase**, in that order. Check out `inputs.commit_sha`, verify the environment's Firebase project, and use the environment's deployment identity. For production, verify the prior QA run against the same Git commit before publishing. [Firebase CLI in CI](https://firebase.google.com/docs/cli/#use_the_cli_with_ci_systems) · [GitHub Actions authentication with Google Cloud](https://github.com/google-github-actions/auth)
+
+Shipyard requires the three steps to succeed in the reviewed QA workflow run before presenting production approval. The production card shows the same Git commit and the verified QA run. If the branch moves before production approval, Shipyard blocks the dispatch and requires the current commit to pass QA.
+
 In a finished result, **Run project checks** records the configured unit and end-to-end checks against the current run branch. Under **Pull request**, choose **Connect Git remote** to save the clone URL of an existing repository as `origin`. **Create draft PR** lets you review the GitHub destination, base, branch, and editable Markdown description before approving the push and draft together. If the histories are unrelated, Shipyard applies the run’s changes to GitHub’s default branch in a separate worktree. The review lists overlapping files whose run versions will be used. Shipyard reruns the configured checks before publishing that branch. **Push branch** is also available for publishing just the branch. Shipyard uses the local GitHub CLI account (`gh auth login`) to create or find the PR. **Open PR on GitHub** opens the saved URL. Choose **Reopen PR** to review and update the description of a closed, unmerged PR on the run branch before reopening the same PR.
 
 ### Google Cloud releases
@@ -199,7 +244,9 @@ The interactive session returns draft notes and coverage to the dashboard. Selec
 
 Attach files and images when you start a run, send feedback, steer or switch an active run, answer an inbox question or permission prompt, or share reviewed reference notes. Each submission supports up to six files, 3 MB each and 8 MB total. Shipyard saves attachments with run history outside the Git worktree. Files sent with an inbox question or permission answer are available to the agent that asked.
 
-From a completed result, choose **Request code changes** and select Claude or Codex. Include GitHub and LinkedIn URLs directly in the feedback. Shipyard reads what it can through public access and puts browser handoffs in **Needs you** before the revision starts. The run handoff keeps incomplete or blocked references visible under **Pending**, with a browser retry for approved links. The revision can reuse reviewed notes from the completed run. Shipyard bases the revision on that branch’s latest commit. A read-only orchestrator assigns work to the specialists it needs, and the dashboard shows each assignment in order. Shipyard runs the project’s configured checks after each specialist.
+From a completed result, choose **Request code changes** and select Claude or Codex. Include GitHub and LinkedIn URLs directly in the feedback. Shipyard reads what it can through public access and puts browser handoffs in **Needs you** before the revision starts. The run handoff keeps incomplete or blocked references visible under **Pending**, with a browser retry for approved links. The revision can reuse reviewed notes from the completed run. Shipyard bases the revision on that branch’s latest commit. A read-only orchestrator assigns work to the specialists it needs, and the dashboard shows each assignment in order.
+
+For revisions that require independent code review, Shipyard runs the configured project test after each specialist. If the target has a separate end-to-end command, Shipyard runs it once on the reviewed commit after approval. A blocked review returns its findings immediately. A failed end-to-end check can trigger an automatic repair, with fresh checks and a code review of any resulting changes.
 
 **BE-FE** implements features and bug fixes started from the dashboard. Add the **UI/UX specialist** to refine the interface after implementation. From the CLI, add `design` to `--crew` or use `--implementer=ui-ux` for design-led work.
 

@@ -12,6 +12,7 @@ export interface WorkflowDeploymentReview extends DeploymentWorkflow {
   head: string;
   workflowId: number;
   branchRequest?: true;
+  qaRunId?: number;
 }
 
 export type BranchDeploymentSource = Pick<WorkflowDeploymentReview, "repository" | "branch" | "head">;
@@ -25,12 +26,14 @@ export interface DeploymentWorkflowRun {
 
 const apiVersion = ["--header", "X-GitHub-Api-Version: 2026-03-10"];
 const githubRepoPath = (repository: string) => `repos/${new URL(repository).pathname.slice(1)}`;
+const firebaseJob = "Firebase release";
+const firebaseSteps = ["Validate candidate", "Publish Firebase", "Verify Firebase"];
 
 export class WorkflowDeployments {
   constructor(private readonly signal: AbortSignal) {}
 
   async prepare(repo: string, pullRequest: string | undefined, provider: WorkflowDeploymentProvider, config: DeploymentWorkflow,
-    source?: BranchDeploymentSource):
+    source?: BranchDeploymentSource, productionEnvironment?: string):
     Promise<WorkflowDeploymentReview> {
     const repository = await githubOrigin(repo);
     if (!repository) throw new Error("Connect this repository to GitHub before deploying.");
@@ -53,25 +56,28 @@ export class WorkflowDeployments {
     const api = githubApi(repo, this.signal, 12_000);
     const path = githubRepoPath(repository);
     const get = (endpoint: string, ...args: string[]) => api(endpoint, "--method", "GET", ...args).catch(() => undefined);
-    const [metadata, workflow, environment] = await Promise.all([
+    const environments = productionEnvironment ? [config.environment, productionEnvironment] : [config.environment];
+    const [metadata, workflow, ...verifiedEnvironments] = await Promise.all([
       get(`${path}/actions/workflows/${encodeURIComponent(config.workflow)}`, "--jq", 'select(.state == "active") | .id'),
       get(`${path}/contents/.github/workflows/${encodeURIComponent(config.workflow)}?ref=${head}`, "--header", "Accept: application/vnd.github.raw+json"),
-      get(`${path}/environments/${encodeURIComponent(config.environment)}`, "--jq", ".name"),
+      ...environments.map((name) => get(`${path}/environments/${encodeURIComponent(name)}`, "--jq", ".name")),
     ]);
     const workflowId = Number(metadata);
     if (!Number.isSafeInteger(workflowId) || workflowId < 1 || !workflow) {
       throw new Error("Shipyard couldn’t read an active deployment workflow on GitHub. Check the workflow filename and GitHub access.");
     }
-    if (environment?.toLowerCase() !== config.environment.toLowerCase()) {
-      throw new Error("Shipyard couldn’t read the configured GitHub Actions environment. Check that it exists and is accessible.");
+    const inaccessible = environments.find((name, index) => name.toLowerCase() !== verifiedEnvironments[index]?.toLowerCase());
+    if (inaccessible) {
+      throw new Error(`Shipyard couldn’t verify GitHub Actions environment “${inaccessible}”. Check that it exists and is accessible.`);
     }
-    validateDeploymentWorkflow(workflow);
+    validateDeploymentWorkflow(workflow, provider);
     return { ...config, token: randomBytes(24).toString("hex"), provider, repository, branch, head, workflowId,
       ...(source ? { branchRequest: true } : {}) };
   }
 
   async dispatch(repo: string, review: WorkflowDeploymentReview, config: DeploymentWorkflow | undefined, beforeDispatch: () => void) {
-    if (config?.workflow !== review.workflow || config.environment !== review.environment || await githubOrigin(repo) !== review.repository) {
+    if (config?.workflow !== review.workflow || config.environment !== review.environment || config.project !== review.project ||
+        await githubOrigin(repo) !== review.repository) {
       throw new Error("The deployment configuration changed. Verify it again before approving.");
     }
     const current = await draftBase(repo, review.repository, this.signal, review.branchRequest && review.branch === "main" ? "main" : undefined);
@@ -83,7 +89,9 @@ export class WorkflowDeployments {
     try {
       const receipt = JSON.parse(await api(`${githubRepoPath(review.repository)}/actions/workflows/${review.workflowId}/dispatches`,
         "--method", "POST", ...apiVersion, "-f", `ref=${review.branch}`, "-f", `inputs[commit_sha]=${review.head}`,
-        "-f", `inputs[environment]=${review.environment}`, "--jq", "{workflow_run_id}")) as { workflow_run_id?: number };
+        "-f", `inputs[environment]=${review.environment}`, ...(review.project ? ["-f", `inputs[firebase_project]=${review.project}`] : []),
+        ...(review.qaRunId ? ["-f", `inputs[qa_run_id]=${review.qaRunId}`] : []),
+        "--jq", "{workflow_run_id}")) as { workflow_run_id?: number };
       const id = receipt.workflow_run_id;
       if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw new Error("Missing workflow run ID");
       return { id, url: `${review.repository}/actions/runs/${id}`, status: "queued" };
@@ -95,32 +103,69 @@ export class WorkflowDeployments {
   async status(repo: string, review: WorkflowDeploymentReview, run: DeploymentWorkflowRun): Promise<DeploymentWorkflowRun> {
     const api = githubApi(repo, this.signal, 12_000);
     const response = await api(`${githubRepoPath(review.repository)}/actions/runs/${run.id}`, "--method", "GET", ...apiVersion,
-      "--jq", "{head_sha, head_branch, workflow_id, event, status, conclusion}").catch(() => undefined);
+      "--jq", "{head_sha, head_branch, workflow_id, event, status, conclusion, run_attempt, display_title}").catch(() => undefined);
     if (!response) return run;
     const data = JSON.parse(response);
     if (data.head_sha !== review.head || data.head_branch !== review.branch || data.workflow_id !== review.workflowId || data.event !== "workflow_dispatch") {
       return { ...run, status: "completed", conclusion: "reviewed commit or workflow did not match" };
+    }
+    if (review.provider === "firebase-workflow" && data.status === "completed" && data.conclusion === "success") {
+      // GitHub can expose the workflow's default name while a run is queued.
+      if (data.display_title !== `Firebase ${review.environment} | ${review.project} | ${review.head}`) {
+        return { ...run, status: "completed", conclusion: "reviewed Firebase destination did not match" };
+      }
+      if (!Number.isSafeInteger(data.run_attempt) || data.run_attempt < 1) return run;
+      const jobs = await api(`${githubRepoPath(review.repository)}/actions/runs/${run.id}/attempts/${data.run_attempt}/jobs?per_page=100`,
+        "--method", "GET", ...apiVersion, "--jq", ".jobs").catch(() => undefined);
+      if (!jobs) return run;
+      const releaseJobs = (JSON.parse(jobs) as Array<{ name?: string; conclusion?: string; steps?: Array<{ name?: string; conclusion?: string }> }>)
+        .filter(({ name }) => name === firebaseJob);
+      if (releaseJobs.length !== 1 || releaseJobs[0]?.conclusion !== "success" ||
+          !firebaseSteps.every((name) => releaseJobs[0]?.steps?.some((step) => step.name === name && step.conclusion === "success"))) {
+        return { ...run, status: "completed", conclusion: "Firebase validation, publication or verification did not succeed" };
+      }
     }
     return { ...run, status: typeof data.status === "string" ? data.status : run.status,
       conclusion: typeof data.conclusion === "string" ? data.conclusion : undefined };
   }
 }
 
-function validateDeploymentWorkflow(contents: string) {
+function validateDeploymentWorkflow(contents: string, provider: WorkflowDeploymentProvider) {
   const workflow = YAML.parse(contents);
   const inputs = workflow?.on?.workflow_dispatch?.inputs;
   const environmentInput = inputs?.environment;
-  const jobs = Object.values(workflow?.jobs ?? {}) as Array<{ if?: unknown; environment?: unknown }>;
+  const jobs = Object.values(workflow?.jobs ?? {}) as Array<{
+    name?: unknown; if?: unknown; environment?: unknown; strategy?: unknown; "continue-on-error"?: unknown;
+    steps?: Array<{ name?: unknown; if?: unknown; "continue-on-error"?: unknown }>;
+  }>;
   const environmentExpression = "${{ inputs.environment }}";
   const guard = /^\s*(?:\$\{\{\s*github\.sha\s*==\s*inputs\.commit_sha\s*\}\}|github\.sha\s*==\s*inputs\.commit_sha)\s*$/;
   const guarded = jobs.length && jobs.every((job) => typeof job?.if === "string" && guard.test(job.if));
-  const boundEnvironment = jobs.some((job) => job?.environment === environmentExpression ||
-    (job?.environment as { name?: unknown } | undefined)?.name === environmentExpression);
+  const bindsEnvironment = (job: (typeof jobs)[number]) => job?.environment === environmentExpression ||
+    (job?.environment as { name?: unknown } | undefined)?.name === environmentExpression;
+  const allowedInputs = provider === "firebase-workflow" ? ["commit_sha", "environment", "firebase_project", "qa_run_id"] : ["commit_sha", "environment"];
   const extraRequired = Object.entries(inputs ?? {}).some(([name, input]) =>
-    !["commit_sha", "environment"].includes(name) && (input as { required?: boolean; default?: unknown } | null)?.required === true &&
+    !allowedInputs.includes(name) && (input as { required?: boolean; default?: unknown } | null)?.required === true &&
     (input as { default?: unknown }).default === undefined);
   if (inputs?.commit_sha?.required !== true || inputs.commit_sha.type !== "string" || environmentInput?.required !== true ||
-      !["string", "environment"].includes(environmentInput.type) || extraRequired || !guarded || !boundEnvironment) {
+      !["string", "environment"].includes(environmentInput.type) || extraRequired || !guarded || !jobs.some(bindsEnvironment)) {
     throw new Error("The workflow needs commit_sha and environment dispatch inputs, the reviewed commit guard on every job, and the selected GitHub environment on its deployment job.");
+  }
+  if (provider === "firebase-workflow") {
+    if (inputs?.firebase_project?.required !== true || inputs.firebase_project.type !== "string") {
+      throw new Error("The Firebase workflow needs a required firebase_project string input");
+    }
+    if (inputs?.qa_run_id?.type !== "string" || inputs.qa_run_id.required === true ||
+        workflow?.["run-name"] !== "Firebase ${{ inputs.environment }} | ${{ inputs.firebase_project }} | ${{ inputs.commit_sha }}") {
+      throw new Error("The Firebase workflow needs an optional qa_run_id input and a run name binding the environment, project and commit");
+    }
+    const releaseJobs = jobs.filter((job) => job?.name === firebaseJob);
+    const job = releaseJobs[0];
+    const checkpoints = Array.isArray(job?.steps) ? job.steps.filter(({ name }) => firebaseSteps.some((step) => step === name)) : [];
+    if (releaseJobs.length !== 1 || !job || !bindsEnvironment(job) || job.strategy || job["continue-on-error"] ||
+        checkpoints.length !== firebaseSteps.length || checkpoints.some((step, index) =>
+          step.name !== firebaseSteps[index] || step.if !== undefined || step["continue-on-error"])) {
+      throw new Error(`The Firebase workflow needs one environment-bound “${firebaseJob}” job with these required steps in order: ${firebaseSteps.join(", ")}.`);
+    }
   }
 }

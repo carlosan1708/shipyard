@@ -59,7 +59,7 @@ test("guides a local commit toward deployment without starting another revision"
         canPreview: true, handoff: { fileCount: 1, uncommittedCount: 0 },
         publish: { head, destination, canDraftPullRequest: true, pushed: false },
       } });
-      if (request.method() !== "POST") return route.continue();
+      if (request.method() !== "POST" || path === `${runPath}/summary`) return route.continue();
       const body = request.postDataJSON();
       requests.push({ path, body });
       if (path === `${runPath}/draft-pull-request` && body?.action === "review") return route.fulfill({ json: { review: {
@@ -146,6 +146,73 @@ test("a main-branch request in a new chat offers a commit-bound deployment revie
     await expect(update.getByRole("heading", { name: "Deployment queued" })).toBeVisible();
     await expect(update.getByRole("link", { name: "View GitHub Actions progress" })).toHaveAttribute("href", `${repository}/actions/runs/101`);
     expect(calls).toEqual([{ source, provider: "cloud-run" }, { action: "deploy", token, confirm: true }]);
+  } finally {
+    await Promise.all([manager.shutdown(), server.close()]);
+  }
+});
+
+test("the Firebase button reviews QA before offering production for the same commit", async ({ page }, info) => {
+  const workspace = info.outputPath("workspace");
+  await mkdir(workspace, { recursive: true });
+  const production = { workflow: "deploy-firebase.yml", environment: "firebase-production", project: "sample-firebase-prod" };
+  const qa = { environment: "firebase-qa", project: "sample-firebase-qa" };
+  const config = parseConfig({ runsDir: "runs", targets: { sample: { path: ".", test: "npm test",
+    deployments: { firebase: { workflow: production.workflow, qa, production } },
+  } } }, workspace);
+  const manager = new RunManager({ config, roles: loadRoles(), runner: new DemoRunner() });
+  const server = await startUiServer({ manager, config });
+  const source = { repository, branch: "main", head, target: "sample" };
+  const review = { ...source, ...qa, provider: "firebase-workflow", workflow: production.workflow, workflowId: 42, token } as const;
+  const run: RunRecord = {
+    id: "firebase-promotion", kind: "deployment", target: "sample", request: "Deploy sample to Firebase", tags: [], status: "running",
+    createdAt: new Date().toISOString(), repo: workspace, worktree: "", branch: "main", baseSha: head, stages: [],
+    totals: { costUsd: null, durationMs: 0, turns: 0, attempts: 0, reviewWaitMs: 0 },
+    deployment: { provider: "firebase-workflow", phase: "approval", workflowReview: review, firebasePromotion: { production } },
+  };
+  const approvals: unknown[] = [];
+  const productionToken = "review-of-production";
+  try {
+    await page.route("**/api/chat", (route) => route.fulfill({ json: { text: "Review Firebase", options: [],
+      runAnswer: { branchDeployment: { source, providers: ["firebase-workflow"], spanish: false } },
+    } }));
+    await page.route("**/api/deployments/branch", (route) => {
+      expect(route.request().postDataJSON()).toEqual({ source, provider: "firebase-workflow" });
+      manager.store.save(run);
+      return route.fulfill({ status: 202, json: { run } });
+    });
+    await page.route(`**/api/runs/${run.id}/deployment`, (route) => {
+      approvals.push(route.request().postDataJSON());
+      const deployment = manager.store.get(run.id)!.deployment!;
+      const next: RunRecord = { ...run, deployment: { ...deployment, phase: "publishing", dispatchStarted: true, workflowRun: {
+        id: 100 + approvals.length, url: `${repository}/actions/runs/${100 + approvals.length}`, status: "queued",
+      } } };
+      manager.store.save(next);
+      return route.fulfill({ json: { run: next } });
+    });
+    await page.goto(server.url);
+    await page.getByLabel("Repository", { exact: true }).selectOption("sample");
+    const composer = page.getByRole("textbox", { name: "Message" });
+    await composer.fill("Keep this draft");
+    await page.getByRole("button", { name: "Deploy Firebase", exact: true }).click();
+    const approval = page.getByRole("article", { name: "Deployment approval" });
+    await expect(approval).toContainText(qa.project);
+    await expect(approval.getByTitle(head)).toBeVisible();
+    await expect(composer).toHaveValue("Keep this draft");
+    await expect(approval.getByRole("button", { name: "Approve production deployment" })).toHaveCount(0);
+    await approval.getByRole("button", { name: "Approve QA deployment" }).click();
+    await expect(page.getByRole("heading", { name: "Firebase QA queued" })).toBeVisible();
+    await expect(approval).toBeHidden();
+    expect(approvals).toEqual([{ action: "deploy", token, confirm: true }]);
+
+    manager.store.save({ ...run, deployment: { ...run.deployment!, workflowReview: { ...review, ...production, token: productionToken },
+      firebasePromotion: { production, qaRun: { id: 101, url: `${repository}/actions/runs/101`, status: "completed", conclusion: "success" } },
+    } });
+    await expect(approval.getByTitle(head)).toBeVisible();
+    await expect(approval).toContainText(production.project);
+    await expect(approval.getByRole("link", { name: "View verified QA run" })).toHaveAttribute("href", `${repository}/actions/runs/101`);
+    await approval.getByRole("button", { name: "Approve production deployment" }).click();
+    await expect(page.getByRole("heading", { name: "Firebase production queued" })).toBeVisible();
+    expect(approvals.at(-1)).toEqual({ action: "deploy", token: productionToken, confirm: true });
   } finally {
     await Promise.all([manager.shutdown(), server.close()]);
   }

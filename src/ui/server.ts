@@ -146,7 +146,8 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
           stages: STAGES,
           optionalStages: OPTIONAL_STAGES,
           implementers: IMPLEMENTERS,
-          targets: opts.manager.targets().map((t) => ({ name: t.name, path: t.path, e2e: Boolean(t.e2e), browserAccess: t.browserAccess })),
+          targets: opts.manager.targets().map((t) => ({ name: t.name, path: t.path, e2e: Boolean(t.e2e), browserAccess: t.browserAccess,
+            ...(t.focusedPlaywright ? { focusedPlaywright: true } : {}) })),
           runs: opts.manager.store.list(),
           active: opts.manager.activeRunIds(),
           pauseRequested: opts.manager.pauseRequestedRunIds(),
@@ -173,8 +174,9 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
       }
 
       if (req.method === "PATCH" && runMatch) {
-        const body = await readJson(req) as { archived?: unknown; acknowledgeCompletion?: unknown };
-        if (typeof body?.archived === "boolean") return json(res, 200, { run: opts.manager.setArchived(runMatch[1]!, body.archived) });
+        const body = await readJson(req) as { archived?: unknown; acknowledgeCompletion?: unknown; finishedAt?: unknown };
+        if (typeof body?.archived === "boolean") return json(res, 200, { run: opts.manager.setArchived(runMatch[1]!, body.archived,
+          typeof body.finishedAt === "string" ? body.finishedAt : undefined) });
         if (typeof body?.acknowledgeCompletion === "string") return json(res, 200, { run: opts.manager.acknowledgeCompletion(runMatch[1]!, body.acknowledgeCompletion) });
         throw new UserError("Choose an archive or completion action");
       }
@@ -190,6 +192,12 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
       if (req.method === "GET" && resultMatch) {
         const runId = resultMatch[1]!;
         return json(res, 200, url.searchParams.get("head") === "1" ? { head: await opts.manager.resultHead(runId) } : await opts.manager.result(runId));
+      }
+
+      const summaryMatch = url.pathname.match(/^\/api\/runs\/([\w-]+)\/summary$/);
+      if (req.method === "POST" && summaryMatch) {
+        const body = await readJson(req) as { finishedAt?: unknown; retry?: unknown } | null;
+        return json(res, 200, await opts.manager.completionSummary(summaryMatch[1]!, body ?? {}));
       }
 
       const remoteMatch = url.pathname.match(/^\/api\/runs\/([\w-]+)\/remote$/);
@@ -352,6 +360,15 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
         return;
       }
 
+      if (req.method === "POST" && url.pathname === "/api/playwright-plan") {
+        const body = await readJson(req, 32_000) as Parameters<RunManager["suggestPlaywright"]>[0] | null;
+        const disconnected = new AbortController();
+        res.once("close", () => disconnected.abort());
+        const plan = await opts.manager.suggestPlaywright(body ?? {}, disconnected.signal);
+        if (!disconnected.signal.aborted) return json(res, 200, plan);
+        return;
+      }
+
       if (req.method === "POST" && url.pathname === "/api/runs") {
         const body = (await readJson(req, ATTACHMENT_REQUEST_LIMIT)) as Partial<StartRequest>;
         const id = opts.manager.start({
@@ -371,6 +388,7 @@ export async function startUiServer(opts: UiServerOptions): Promise<UiServer> {
           browserAccess: body.browserAccess,
           referenceUrls: body.referenceUrls,
           browserReferenceHelp: body.browserReferenceHelp,
+          playwrightSpecs: body.playwrightSpecs,
           budgetUsd: body.budgetUsd === undefined || body.budgetUsd === null ? undefined : Number(body.budgetUsd),
         });
         return json(res, 201, { id });

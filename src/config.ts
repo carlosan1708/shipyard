@@ -5,19 +5,31 @@ import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 import type { EffortLevel } from "@anthropic-ai/claude-agent-sdk";
 import type { AuthMode } from "./auth.ts";
+import { parseFocusedPlaywright } from "./playwright-scope.ts";
 
 /** The shipyard repository root (works from `npm run` and from bin/shipyard.mjs). */
 export const SHIPYARD_ROOT = process.env.SHIPYARD_ROOT ?? resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-export const WORKFLOW_DEPLOYMENT_PROVIDERS = ["aws", "azure", "cloud-run"] as const;
+const SINGLE_ENVIRONMENT_PROVIDERS = ["aws", "azure", "cloud-run"] as const;
+export const WORKFLOW_DEPLOYMENT_PROVIDERS = [...SINGLE_ENVIRONMENT_PROVIDERS, "firebase-workflow"] as const;
 export type WorkflowDeploymentProvider = (typeof WORKFLOW_DEPLOYMENT_PROVIDERS)[number];
 export type DeploymentProvider = "firebase" | WorkflowDeploymentProvider;
-export const DEPLOYMENT_LABELS = { firebase: "Firebase Hosting", aws: "AWS", azure: "Azure", "cloud-run": "Cloud Run" } as const;
+export const DEPLOYMENT_LABELS = {
+  firebase: "Firebase Hosting", "firebase-workflow": "Firebase Hosting + Cloud Functions",
+  aws: "AWS", azure: "Azure", "cloud-run": "Cloud Run",
+} as const;
 export const isWorkflowDeploymentProvider = (provider: unknown): provider is WorkflowDeploymentProvider =>
   WORKFLOW_DEPLOYMENT_PROVIDERS.some((entry) => entry === provider);
 export interface DeploymentWorkflow {
   workflow: string;
   environment: string;
+  project?: string;
+}
+
+interface FirebaseWorkflow {
+  workflow: string;
+  qa: { environment: string; project: string };
+  production: { environment: string; project: string };
 }
 
 export interface DockerChecks {
@@ -34,13 +46,27 @@ export interface Target {
   test: string;
   /** E2E command, run as the gate after the E2E stage. Optional. */
   e2e?: string;
+  /** Alternate Playwright command that accepts exact file filters. */
+  focusedPlaywright?: { command: string; directory: string };
+  /** Time limit in milliseconds for each project check. */
+  checkTimeoutMs?: number;
   /** Run project check commands in this Linux container image. */
   checksDocker?: DockerChecks;
   /** Verify static pages in a host-managed Chrome session. */
   browserCheck?: boolean;
   /** Default browser-tool permission for new runs against this target. */
   browserAccess?: boolean;
-  deployments?: Partial<Record<WorkflowDeploymentProvider, DeploymentWorkflow>>;
+  deployments?: Partial<Record<(typeof SINGLE_ENVIRONMENT_PROVIDERS)[number], DeploymentWorkflow>> & { firebase?: FirebaseWorkflow };
+}
+
+export function deploymentWorkflow(target: Target | undefined, provider: DeploymentProvider, stage: "qa" | "production" = "qa"): DeploymentWorkflow | undefined {
+  if (provider === "firebase") return;
+  if (provider === "firebase-workflow") {
+    const config = target?.deployments?.firebase;
+    if (config) return { workflow: config.workflow, ...config[stage] };
+    return;
+  }
+  return target?.deployments?.[provider];
 }
 
 function dockerChecks(value: unknown, target: string): DockerChecks | undefined {
@@ -62,14 +88,33 @@ function deploymentWorkflows(value: unknown, target: string): Target["deployment
   const field = `targets.${target}.deployments`;
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${field} must map cloud providers to workflows`);
   const deployments: NonNullable<Target["deployments"]> = {};
+  const validEnvironment = (name: unknown): name is string => typeof name === "string" && Boolean(name.trim()) &&
+    name === name.trim() && name.length <= 255 && !/[\x00-\x1f\x7f]/.test(name);
+  const firebaseDestination = (value: unknown, stage: string) => {
+    const { environment, project } = (value ?? {}) as Record<string, unknown>;
+    if (!validEnvironment(environment) || typeof project !== "string" || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(project)) {
+      throw new Error(`${field}.firebase.${stage} needs a GitHub Actions environment and a Firebase project ID`);
+    }
+    return { environment, project };
+  };
   for (const [provider, settings] of Object.entries(value)) {
-    if (!isWorkflowDeploymentProvider(provider)) throw new Error(`${field}.${provider} is unsupported`);
-    const { workflow, environment } = settings ?? {};
+    if (provider !== "firebase" && (!isWorkflowDeploymentProvider(provider) || provider === "firebase-workflow")) {
+      throw new Error(`${field}.${provider} is unsupported`);
+    }
+    const { workflow, environment, qa, production } = settings ?? {};
     if (typeof workflow !== "string" || !/^[a-z0-9][a-z0-9._-]*\.ya?ml$/i.test(workflow)) {
       throw new Error(`${field}.${provider}.workflow must be a filename in .github/workflows`);
     }
-    if (typeof environment !== "string" || !environment.trim() || environment !== environment.trim() ||
-      environment.length > 255 || /[\x00-\x1f\x7f]/.test(environment)) {
+    if (provider === "firebase") {
+      const qaTarget = firebaseDestination(qa, "qa");
+      const productionTarget = firebaseDestination(production, "production");
+      if (qaTarget.environment.toLowerCase() === productionTarget.environment.toLowerCase() || qaTarget.project === productionTarget.project) {
+        throw new Error(`${field}.firebase needs distinct environments and Firebase projects for QA and production`);
+      }
+      deployments.firebase = { workflow, qa: qaTarget, production: productionTarget };
+      continue;
+    }
+    if (!validEnvironment(environment)) {
       throw new Error(`${field}.${provider}.environment must be a GitHub Actions environment name`);
     }
     deployments[provider] = { workflow, environment };
@@ -205,13 +250,24 @@ export function parseConfig(raw: Record<string, unknown>, baseDir: string): Ship
     if (typeof t.test !== "string") throw new Error(`targets.${name}.test is required`);
     if (t.browserCheck !== undefined && typeof t.browserCheck !== "boolean") throw new Error(`targets.${name}.browserCheck must be true or false`);
     if (t.browserAccess !== undefined && typeof t.browserAccess !== "boolean") throw new Error(`targets.${name}.browserAccess must be true or false`);
+    const checkTimeoutMs = t.checkTimeoutMs;
+    if (checkTimeoutMs !== undefined && (typeof checkTimeoutMs !== "number" || !Number.isSafeInteger(checkTimeoutMs) ||
+        checkTimeoutMs <= 0 || checkTimeoutMs > 2_147_483_647)) {
+      throw new Error(`targets.${name}.checkTimeoutMs must be a positive integer within the Node timer range`);
+    }
     const checksDocker = dockerChecks(t.checksDocker, name);
     const deployments = deploymentWorkflows(t.deployments, name);
+    const focusedPlaywright = parseFocusedPlaywright(t.focusedPlaywright, name);
+    if (focusedPlaywright && (typeof t.e2e !== "string" || !t.e2e.trim())) {
+      throw new Error(`targets.${name}.focusedPlaywright requires the full e2e command`);
+    }
     targets[name] = {
       name,
       path: expandPath(t.path, baseDir),
       test: t.test,
       e2e: typeof t.e2e === "string" ? t.e2e : undefined,
+      ...(focusedPlaywright ? { focusedPlaywright } : {}),
+      ...(checkTimeoutMs === undefined ? {} : { checkTimeoutMs }),
       ...(checksDocker === undefined ? {} : { checksDocker }),
       ...(t.browserCheck === undefined ? {} : { browserCheck: t.browserCheck }),
       ...(t.browserAccess === undefined ? {} : { browserAccess: t.browserAccess }),

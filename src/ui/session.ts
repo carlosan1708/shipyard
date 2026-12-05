@@ -16,7 +16,7 @@ export interface UiSession {
   revision?: string;
 }
 
-/** Identify the dashboard's server code, assets, and runtime dependencies at launch. */
+/** Identify the dashboard's server code, assets, runtime dependencies, and settings at launch. */
 export function dashboardRevision(): string {
   const checkout = fileURLToPath(new URL("../../", import.meta.url));
   const hash = createHash("sha256");
@@ -33,6 +33,7 @@ export function dashboardRevision(): string {
     }
   }
   for (const file of ["package.json", "package-lock.json"]) addFile(file);
+  if (existsSync(join(checkout, "shipyard.config.yaml"))) addFile("shipyard.config.yaml");
   for (const dir of ["src", "ui", "bin", "plugins/shipyard"]) addDirectory(dir);
   return hash.digest("hex").slice(0, 12);
 }

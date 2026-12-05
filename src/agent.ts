@@ -39,8 +39,8 @@ export interface AgentRequest {
   cwd: string;
   lane: Lane;
   signal?: AbortSignal;
-  /** Advisory chat can research public sources and use supplied context. */
-  advisoryOnly?: boolean;
+  /** Advisory chat can research public sources; offline advice uses only supplied context. */
+  advisoryOnly?: true | "offline";
   /** The user grants read-only inspection of this worktree’s static preview. */
   browserAccess?: boolean;
   /** Continue an earlier session of the same role (keeps its context, avoids re-reading the repo). */
@@ -148,8 +148,9 @@ export class ClaudeAgentRunner implements AgentRunner {
     // Enforced in-process for every tool call: publish guard, worktree boundary, role lane.
     const guard: HookCallback = async (input) => {
       if (input.hook_event_name !== "PreToolUse") return {};
-      const verdict = req.advisoryOnly ? { allowed: input.tool_name === "WebSearch" || input.tool_name === `mcp__${BROWSER_SERVER}__${PUBLIC_WEB_TOOL}`,
-        reason: "Chat tools are limited to public web research" } :
+      const verdict = req.advisoryOnly === "offline" ? { allowed: false, reason: "This summary uses only the supplied evidence" } :
+        req.advisoryOnly ? { allowed: input.tool_name === "WebSearch" || input.tool_name === `mcp__${BROWSER_SERVER}__${PUBLIC_WEB_TOOL}`,
+          reason: "Chat tools are limited to public web research" } :
         checkToolUse(input.tool_name, input.tool_input, { root: req.cwd, lane: req.lane });
       if (verdict.allowed) return {};
       req.onEvent?.({ type: "denied", tool: input.tool_name, reason: verdict.reason });
@@ -165,7 +166,8 @@ export class ClaudeAgentRunner implements AgentRunner {
     // With a human available, the agent also gets AskUserQuestion and the ask-only tools; every
     // call outside the role's allowlist goes to the human. Headless, the role's tools are all it has.
     const ask = req.advisoryOnly ? undefined : req.ask;
-    const allowedTools = req.advisoryOnly ? ["WebSearch"] : [...new Set([...req.role.tools, "WebSearch"])];
+    const allowedTools = req.advisoryOnly === "offline" ? [] :
+      req.advisoryOnly ? ["WebSearch"] : [...new Set([...req.role.tools, "WebSearch"])];
     const askTools = (this.opts.askTools ?? []).filter((tool) => tool !== "WebFetch" && tool !== "WebSearch");
     const tools = ask ? [...new Set([...allowedTools, "AskUserQuestion", ...askTools])] : allowedTools;
     const toolNotes = new Map<string, string>();
@@ -196,9 +198,11 @@ export class ClaudeAgentRunner implements AgentRunner {
     let browser: Awaited<ReturnType<typeof startAgentWebTools>> | undefined;
     try {
       req.signal?.throwIfAborted();
-      browser = await startAgentWebTools(req.advisoryOnly ? undefined : req.cwd, Boolean(req.browserAccess), controller.signal,
-        (detail) => req.onEvent?.({ type: "tool", tool: "Browser", detail }),
-        (url) => req.onEvent?.({ type: "tool", tool: "WebRead", detail: url }));
+      if (req.advisoryOnly !== "offline") {
+        browser = await startAgentWebTools(req.advisoryOnly ? undefined : req.cwd, Boolean(req.browserAccess), controller.signal,
+          (detail) => req.onEvent?.({ type: "tool", tool: "Browser", detail }),
+          (url) => req.onEvent?.({ type: "tool", tool: "WebRead", detail: url }));
+      }
       const session = query({
         prompt: req.images?.length ? imagePrompt(req) : req.prompt,
         options: {

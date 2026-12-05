@@ -34,6 +34,19 @@ export class DemoRunner implements AgentRunner {
         structured = await demoChat(req.prompt, tool);
         summary = "Suggested demo run options.";
         break;
+      case "run-summary": {
+        const run = JSON.parse(req.prompt);
+        const finish = run.availableActions.includes("finish");
+        structured = {
+          summary: run.status === "passed" ?
+            run.stages.findLast(({ report }: { report?: string }) => report)?.report ?? "The demo run completed." :
+            run.error ?? "The demo run ended before the requested work was complete.",
+          next: finish ? "The demo request is complete. You can archive this run." : "Review the saved result before continuing.",
+          actions: finish ? [{ kind: "finish", label: "Finish and archive", request: "" }] : [],
+        };
+        summary = "Summarized the demo run.";
+        break;
+      }
       case "local-app":
         await tool("Read", join(req.cwd, "package.json"));
         structured = existsSync(join(req.cwd, "index.html"))

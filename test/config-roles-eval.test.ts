@@ -30,6 +30,16 @@ test("config rejects bad values", () => {
   assert.throws(() => parseConfig({ maxBudgetUsdPerRun: "ten" }, "/"), /maxBudgetUsdPerRun/);
 });
 
+test("targets can set a check timeout without changing the default for other repositories", () => {
+  const target = { path: "repo", test: "npm test" };
+  const configure = (checkTimeoutMs?: unknown) => parseConfig({ targets: { standard: target, extended: { ...target, checkTimeoutMs } } }, "/");
+  assert.equal(configure(1_500_000).targets.extended?.checkTimeoutMs, 1_500_000);
+  assert.equal(configure(1_500_000).targets.standard?.checkTimeoutMs, undefined);
+  for (const value of [0, "1500000", 10.5, Infinity, 2_147_483_648]) {
+    assert.throws(() => configure(value), /targets\.extended\.checkTimeoutMs/);
+  }
+});
+
 test("Docker project checks are opt-in per target and accept tagged or pinned images", () => {
   const tagged = { image: "node:22-bookworm", install: "npm ci --ignore-scripts" };
   const pinned = { image: `registry.example:5000/project/node@sha256:${"a".repeat(64)}` };
@@ -53,10 +63,24 @@ test("Docker project check config rejects image flags and invalid install comman
   }
 });
 
+test("a Firebase release needs separate projects and GitHub environments", () => {
+  const firebase = { workflow: "deploy-firebase.yml",
+    qa: { environment: "firebase-qa", project: "app-firebase-qa" },
+    production: { environment: "firebase-production", project: "app-firebase-prod" },
+  };
+  const configure = (value: typeof firebase) => parseConfig({
+    targets: { sample: { path: ".", test: "npm test", deployments: { firebase: value } } },
+  }, "/");
+  assert.deepEqual(configure(firebase).targets.sample?.deployments?.firebase, firebase);
+  assert.throws(() => configure({ ...firebase, production: { ...firebase.production, environment: "FIREBASE-QA" } }), /distinct environments/);
+  assert.throws(() => configure({ ...firebase, production: { ...firebase.production, project: firebase.qa.project } }), /distinct environments/);
+});
+
 test("the shipped roles load from the plugin's agent files", () => {
   const roles = loadRoles();
-  assert.deepEqual([...roles.keys()].sort(), ["backend", "bug-triager", "chat-advisor", "dependency-updater", "docs-writer", "e2e-tester", "frontend", "google-cloud-releaser", "local-app", "orchestrator", "planner", "release-manager", "reviewer", "security-auditor", "ui-ux"]);
+  assert.deepEqual([...roles.keys()].sort(), ["backend", "bug-triager", "chat-advisor", "dependency-updater", "docs-writer", "e2e-tester", "frontend", "google-cloud-releaser", "local-app", "orchestrator", "planner", "release-manager", "reviewer", "run-summary", "security-auditor", "ui-ux"]);
   assert.deepEqual(roles.get("chat-advisor")?.tools, []);
+  assert.deepEqual(roles.get("run-summary")?.tools, []);
   // Read-only roles get no editing tools at all; the lane and post-stage revert back that up.
   for (const name of ["local-app", "orchestrator", "planner", "reviewer", "security-auditor"]) assert.ok(!roles.get(name)!.tools.some((t) => ["Edit", "Write"].includes(t)), name);
   const backend = roles.get("backend")!;

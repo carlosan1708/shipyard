@@ -94,6 +94,25 @@ fs.writeFileSync(args[args.indexOf("--output-last-message") + 1], JSON.stringify
   ]);
 });
 
+test("Codex run summaries disable web and shell tools and run outside the project", async (t) => {
+  const root = fixture(t);
+  const executable = writeTestExecutable(root, "fake-summary-codex", `
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.readFileSync(0, "utf8");
+console.log(JSON.stringify({type: "turn.completed"}));
+fs.writeFileSync(args[args.indexOf("--output-last-message") + 1], JSON.stringify({args, cwd: process.cwd()}));
+`);
+  const reply = await new CodexAgentRunner(10_000, executable).run({ role: requireRole(loadRoles(), "run-summary"),
+    prompt: "Summarize the recorded outcome", cwd: root, lane: "none", advisoryOnly: "offline" });
+  assert.ok(reply.ok, reply.error ?? "Codex run summary failed");
+  const { args, cwd } = JSON.parse(reply.summary) as { args: string[]; cwd: string };
+  assert.notEqual(cwd, root);
+  assert.ok(args.includes('web_search="disabled"'));
+  assert.ok(args.includes("features.shell_tool=false"));
+  assert.ok(!args.some((arg) => arg.startsWith("mcp_servers.")));
+});
+
 test("Codex reads JSONL events and final structured output, and resumes with the current lane", async (t) => {
   const root = fixture(t);
   const repo = join(root, "repo");

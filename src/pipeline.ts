@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import { addTokenUsage, type AgentAnswer, type AgentAsk, type AgentResult, type AgentRunner, type TokenUsage } from "./agent.ts";
@@ -8,8 +8,9 @@ import { BROWSER_TOOL_NOTE } from "./browser-tool.ts";
 import { recordBugExpectation, verifyBugFix } from "./bug-verification.ts";
 import { providerOptions, type Provider, type RunEffort, type ShipyardConfig, type Target } from "./config.ts";
 import { DockerCleanupError, removeCheckContainer, requireDockerChecks, type DockerCheckObserver } from "./docker-check.ts";
-import { git, isProjectCheckSandboxError, sh, tail, type ExecResult } from "./exec.ts";
+import { git, isProjectCheckSandboxError, projectCheckBlocker, sh, tail, type ExecResult } from "./exec.ts";
 import { inLane, type Lane } from "./guards.ts";
+import { scopedPlaywrightTarget } from "./playwright-scope.ts";
 import {
   blockingFindings,
   blockingSecurityFindings,
@@ -52,7 +53,7 @@ import { requireRole, type Role } from "./roles.ts";
 import type { RunControl } from "./run-control.ts";
 import { MAX_PUBLIC_REFERENCES, missingReferencePermissions, parseReferencePermissions, readPublicReference, referenceLinks, sharedReference, type ReferenceCheck, type ReferenceReview } from "./references.ts";
 import { canRepairRevisionRole, gateOk, type AttemptRecord, type GateRecord, type RunFollowUp, type RunKind, type RunRecord, type RunStatus, type RunStore, type StageRecord } from "./store.ts";
-import { changedFiles, commitAll, createWorktree, detachedWorktree, removeWorktree, repoRoot, revertFiles, withRepoLock, worktreeSnapshot } from "./worktree.ts";
+import { changedFiles, commitAll, createWorktree, detachedWorktree, removeWorktree, repoRoot, revertFiles, withRepoLock, worktreeSnapshot, worktreeSnapshotDigest } from "./worktree.ts";
 
 /** Agent stops that still deserve grading: the agent ran out of room, but may have done the work. */
 const LIMIT_ERRORS = new Set(["error_max_turns", "error_max_budget_usd"]);
@@ -68,7 +69,8 @@ class RunStoppedError extends Error {}
 
 /** Every stage, in the order a run goes through them. */
 export const STAGES = ["triage", "plan", "implement", "design", "review", "revise", "security", "security-recheck", "harden", "e2e", "repair", "review-recheck", "docs", "release", "cloud-release"] as const;
-export type StageName = (typeof STAGES)[number] | "reference" | "orchestrate" | RevisionSpecialist;
+export type StageName = (typeof STAGES)[number] | "reference" | "orchestrate" | "revision-checks" | "revision-repair-review" | RevisionSpecialist;
+type CodeReviewStage = "review" | "review-recheck" | "revision-repair-review";
 
 const REVISION_SPECIALISTS = {
   backend: "any",
@@ -174,6 +176,7 @@ export interface PipelineRequest {
   id?: string;
   resume?: RunRecord;
   followUp?: RunFollowUp;
+  playwrightSpecs?: string[];
   continueBranch?: Pick<RunRecord, "repo" | "branch" | "worktree" | "baseSha" | "branchBaseSha" | "publication" | "bugVerification">;
   browserAccess?: boolean;
   referenceUrls?: string[];
@@ -209,6 +212,8 @@ interface StageSpec {
   prompt: string;
   gates: string[];
   browserCheck?: boolean;
+  /** Run the configured gates on the reviewed commit without starting an agent. */
+  checksOnly?: boolean;
   /** For bug triage, the gate expects the project test command to fail. */
   expectGateFailure?: boolean;
   /** What to tell the agent when a gate goes the wrong way. Defaults to the gate output. */
@@ -276,14 +281,19 @@ interface StageOutcome {
  * or stop the run.
  */
 export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps): Promise<RunRecord> {
-  const { target, kind, request, resume, continueBranch } = req;
-  const deps: StageDeps = { ...inputDeps, checksDocker: target.checksDocker };
+  const { kind, request, resume, continueBranch } = req;
+  const playwrightSpecs = resume ? resume.playwrightSpecs : req.playwrightSpecs;
+  const target = scopedPlaywrightTarget(req.target, playwrightSpecs);
+  const focusedTestInstruction = playwrightSpecs?.length ?
+    `The user approved focused Playwright coverage. Put new scenarios for this run in these selected specs so the gate executes them: ${playwrightSpecs.join(", ")}. Call out any scenarios that need coverage outside those files.` : undefined;
+  const deps: StageDeps = { ...inputDeps, checksDocker: target.checksDocker, gateTimeoutMs: inputDeps.gateTimeoutMs ?? target.checkTimeoutMs };
   const log = deps.log ?? (() => {});
   const referenceUrls = resume ? resume.referenceUrls ?? []
     : parseReferencePermissions(req.referenceUrls ?? referenceLinks(request).slice(0, MAX_PUBLIC_REFERENCES));
   const followUp = resume?.followUp ?? req.followUp;
   const orchestrator = followUp?.orchestrated ? requireRole(deps.roles, "orchestrator") : undefined;
   const crew = new Set<OptionalStage>(req.crew ?? DEFAULT_CREW);
+  if (playwrightSpecs) crew.add("e2e");
   // Stages that don't apply to this kind of run are dropped, so the record shows what really ran.
   if (kind !== "bug") crew.delete("triage");
   if (kind === "deps") {
@@ -344,6 +354,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
     publication: continueBranch?.publication,
     bugVerification: continueBranch?.bugVerification,
     followUp,
+    playwrightSpecs,
     attachments: req.attachments,
     browserAccess: req.browserAccess ?? target.browserAccess,
     referenceUrls: referenceUrls.length ? referenceUrls : undefined,
@@ -400,7 +411,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
     deps.store.save(run);
   };
 
-  const codeReview = (role: Role, prompt: string, name: "review" | "review-recheck"): StageSpec => ({
+  const codeReview = (role: Role, prompt: string, name: CodeReviewStage): StageSpec => ({
     name, role, lane: "none", readOnly: true, prompt, gates: [], maxAttempts: 1,
     failureContinues: true,
     outputSchema: REVIEW_SCHEMA as unknown as Record<string, unknown>,
@@ -413,8 +424,8 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
     },
   });
 
-  const recheckCode = async (role: Role, prompt: string): Promise<RunStatus | undefined> => {
-    const outcome = await runStage(codeReview(role, prompt, "review-recheck"), run, deps);
+  const recheckCode = async (role: Role, prompt: string, name: CodeReviewStage = "review-recheck"): Promise<RunStatus | undefined> => {
+    const outcome = await runStage(codeReview(role, prompt, name), run, deps);
     if (outcome.stopped) return "stopped";
     if (!outcome.passed) {
       run.error = outcome.summary || "The code review needs a verdict on the corrected changes.";
@@ -482,6 +493,12 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
     ]);
     if (signal?.aborted) return finish("stopped");
     if (orchestrator && followUp) {
+      const finalCheck = reviewer && followUp.review && target.e2e && target.e2e !== target.test &&
+        (!resume || followUp.checksAfterReview) ? target.e2e : undefined;
+      if (finalCheck && !run.followUp?.checksAfterReview) {
+        run.followUp = { ...followUp, checksAfterReview: true };
+        deps.store.save(run);
+      }
       const outstanding = followUp.review?.findings;
       const revisionRequest = outstanding ? `${request}\n\nOutstanding code review findings:\n${outstanding}` : request;
       const specialists = (Object.keys(REVISION_SPECIALISTS) as RevisionSpecialist[])
@@ -506,23 +523,25 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
         return finish("failed");
       }
       const browserRole = assignments.findLast(({ role }) => role !== "docs-writer" && role !== "e2e-tester")?.role ?? assignments.at(-1)?.role;
-      const gates = target.e2e ? [target.test, target.e2e] : [target.test];
+      const gates = target.e2e && !finalCheck ? [target.test, target.e2e] : [target.test];
+      const repairRevisionPrompt = (prompt: string, failure?: GateRecord) => [
+        prompt,
+        "Repair the failed check in the existing worktree. Preserve the requested behavior and unrelated saved edits. If the feedback explicitly changes a value the test asserts, update that expectation and keep the coverage. Fix application behavior when the test still reflects the user's request.",
+        "Carry out the diagnosis and repair yourself. Ask the user only for a required permission or a decision you cannot infer from their feedback. Shipyard will run the required checks after your repair.",
+        failure ? gateFailurePrompt({ ...failure, output: failure.outputTail }) : "",
+      ].filter(Boolean).join("\n\n");
       for (const { role, task } of assignments) {
         const saved = resume?.stages.find((stage) => stage.name === role);
         const spec: StageSpec = {
           name: role, role: requireRole(deps.roles, role), lane: REVISION_SPECIALISTS[role], maxAttempts,
-          prompt: specialistPrompt(revisionRequest, target, followUp.brief, task), gates,
+          prompt: [specialistPrompt(revisionRequest, target, followUp.brief, task),
+            role === "e2e-tester" ? focusedTestInstruction : undefined].filter(Boolean).join("\n\n"), gates,
           browserCheck: target.browserCheck && role === browserRole,
           allowNoChanges: role === "docs-writer" || role === "dependency-updater",
         };
         const repair = (failure: GateRecord | undefined, attempts: number) => runStage({
           ...spec, role: requireRole(deps.roles, "backend"), lane: "any", repairing: true, maxAttempts: attempts,
-          prompt: [
-            spec.prompt,
-            "Repair the failed check in the existing worktree. Preserve the requested behavior and unrelated saved edits. If the feedback explicitly changes a value the test asserts, update that expectation and keep the coverage. Fix application behavior when the test still reflects the user's request.",
-            "Carry out the diagnosis and repair yourself. Ask the user only for a required permission or a decision you cannot infer from their feedback. Shipyard will run the required checks after your repair.",
-            failure ? gateFailurePrompt({ ...failure, output: failure.outputTail }) : "",
-          ].filter(Boolean).join("\n\n"),
+          prompt: repairRevisionPrompt(spec.prompt, failure),
         }, run, deps);
         const manualRepair = deps.repairStage === role;
         let outcome: StageOutcome;
@@ -534,7 +553,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
           outcome = await runStage(spec, run, deps);
           const attempt = outcome.record.attempts.at(-1);
           const failure = attempt?.gates.find((gate) => !gateOk(gate) && gates.includes(gate.command));
-          if (attempt && failure && !attempt.rechecked && !outcome.passed && !outcome.stopped && !outcome.replayed &&
+          if (attempt && failure && !failure.blocker && !attempt.rechecked && !outcome.passed && !outcome.stopped && !outcome.replayed &&
               !outOfBudget(run) && canRepairRevisionRole(role)) {
             outcome.record.autoRepair = { command: failure.command, afterAttempt: attempt.attempt };
             log(`  automatically repairing \`${failure.command}\` in ${role}`);
@@ -546,8 +565,39 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
         await commit(outcome);
       }
       if (reviewer && followUp.review) {
-        const blocked = await recheckCode(reviewer, reviewPrompt(kind, revisionRequest, followUp.review.baseSha, followUp.brief));
+        const prompt = reviewPrompt(kind, revisionRequest, followUp.review.baseSha, followUp.brief);
+        const blocked = await recheckCode(reviewer, prompt);
         if (blocked) return finish(blocked);
+        if (finalCheck) {
+          const validation = await runStage({
+            name: "revision-checks", role: reviewer, lane: "none", readOnly: true, checksOnly: true,
+            prompt: "Run the end-to-end checks on the reviewed revision.", gates: [finalCheck], maxAttempts: 1,
+          }, run, deps);
+          if (validation.stopped) return finish("stopped");
+          if (!validation.passed) {
+            const attempt = validation.record.attempts.at(-1);
+            const redirected = attempt?.interrupted === "redirected";
+            const failure = attempt?.gates.find((gate) => !gateOk(gate));
+            if (run.error || (!failure && !redirected) || failure?.blocker ||
+              !assignments.some(({ role }) => canRepairRevisionRole(role)) || outOfBudget(run)) {
+              return finish("failed");
+            }
+            const repaired = await runStage({
+              name: "repair", role: requireRole(deps.roles, "backend"), lane: "any", repairing: true,
+              prompt: failure ? repairRevisionPrompt(revisionRequest, failure) :
+                `${revisionRequest}\n\nApply the user's updated instructions to the reviewed revision.`,
+              gates: [target.test, finalCheck], browserCheck: target.browserCheck, allowNoChanges: true,
+              maxAttempts: deps.repairStage === "repair" ? maxAttempts : 1,
+            }, run, deps);
+            if (repaired.stopped) return finish("stopped");
+            if (!repaired.passed) return finish("failed");
+            await commit(repaired);
+            if (repaired.record.commit) {
+              const repairBlocked = await recheckCode(reviewer, prompt, "revision-repair-review");
+              if (repairBlocked) return finish(repairBlocked);
+            }
+          }
+        }
       }
       return finish("passed");
     }
@@ -762,8 +812,9 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
           name: "e2e",
           role: tester,
           lane: "tests",
-          prompt: e2ePrompt(kind, request, impl.summary, target, baseSha),
+          prompt: [e2ePrompt(kind, request, impl.summary, target, baseSha), focusedTestInstruction].filter(Boolean).join("\n\n"),
           gates: [target.e2e],
+          allowNoChanges: true,
           maxAttempts: 1,
           failureContinues: true,
         },
@@ -771,6 +822,7 @@ export async function runPipeline(req: PipelineRequest, inputDeps: PipelineDeps)
         deps,
       );
       if (e2e.stopped) return finish("stopped");
+      if (e2e.record.attempts.at(-1)?.gates.some(({ blocker }) => blocker)) return finish("failed");
       // Commit the tests even when they fail: they are the spec the repair stage must meet.
       await commit(e2e);
 
@@ -986,14 +1038,16 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     deps.store.event(run.id, { stage: spec.name, attempt, type: "attempt_start", provider: run.provider, rechecked: true });
     const noChanges = !spec.allowNoChanges && !(await changedFiles(run.worktree)).length;
     const snapshot = noChanges ? undefined : await worktreeSnapshot(run.worktree);
-    const { gates, failed } = noChanges ? { gates: [], failed: undefined } : await runStageGates(spec, run, deps, attempt, signal);
+    const verified = deps.recheckStage === spec.name && savedStageChecks(spec, run, deps, snapshot);
+    const { gates, failed } = noChanges || verified ? { gates: verified || [], failed: undefined } : await runStageGates(spec, run, deps, attempt, signal);
     const changed = snapshot !== undefined && !signal?.aborted &&
       (await worktreeSnapshot(run.worktree).catch(() => undefined)) !== snapshot;
     const stopped = Boolean(control?.stopped);
     const passed = !signal?.aborted && !noChanges && !changed && !failed;
     const summary = noChanges ? "There are no saved edits to recheck." :
       changed ? "The worktree changed during the checks. Recheck when the edits are ready." :
-      passed ? "Rechecked the saved edits. All required checks passed." : "Rechecked the saved edits.";
+      passed ? verified ? "Continued with checks that passed on the same saved edits." :
+        "Rechecked the saved edits. All required checks passed." : "Rechecked the saved edits.";
     if (changed || noChanges) run.error = summary;
     previous.status = stopped ? "stopped" : passed ? "passed" : "failed";
     previous.attempts.push({
@@ -1031,7 +1085,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
 
   if (!group) pauseBeforeStage(run, control, [spec.name]);
   // Runs without live controls keep the existing budget check before creating a stage record.
-  if (!control && !previous?.pendingDockerCheck && outOfBudget(run)) throw budgetReached(run, spec.name);
+  if (!spec.checksOnly && !control && !previous?.pendingDockerCheck && outOfBudget(run)) throw budgetReached(run, spec.name);
   const stage: StageRecord = previous ?? { name: spec.name, role: spec.role.name, status: "running", attempts: [] };
   if (!previous) run.stages.push(stage);
   stage.status = "running";
@@ -1039,12 +1093,12 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
   if (spec.repairing) stage.repairRole = spec.role.name;
   deps.store.save(run);
 
-  const reviewed = deps.checkpoints?.stages.includes(spec.name) ?? false;
+  const checkpointName = spec.name === "revision-repair-review" ? "review-recheck" : spec.name;
+  const reviewed = deps.checkpoints?.stages.includes(checkpointName) ?? false;
   const pending = stage.pendingDockerCheck;
-  const digest = (snapshot: string) => createHash("sha256").update(snapshot).digest("hex");
   const pendingSnapshot = pending && deps.checksDocker && !group &&
     await worktreeSnapshot(cwd).catch(() => undefined);
-  const reusable = pendingSnapshot && pending?.snapshot === digest(pendingSnapshot) ? pending.attempt : undefined;
+  const reusable = pendingSnapshot && pending?.snapshot === worktreeSnapshotDigest(pendingSnapshot) ? pending.attempt : undefined;
   if (pending && !reusable) {
     stage.attempts.push({ ...pending.attempt, interrupted: "interrupted" });
     delete stage.pendingDockerCheck;
@@ -1117,7 +1171,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     const left = budgetLeft(run);
     const allowance = group && left !== undefined ?
       (left - [...group.reserved.values()].reduce((a, b) => a + b, 0)) / Math.max(1, group.active.size - group.reserved.size) : left;
-    if (!saved && allowance !== undefined && allowance + 1e-9 < MIN_ATTEMPT_BUDGET_USD) {
+    if (!saved && !spec.checksOnly && allowance !== undefined && allowance + 1e-9 < MIN_ATTEMPT_BUDGET_USD) {
       if (!previous && attempt === 1) {
         run.stages.splice(run.stages.indexOf(stage), 1);
         deps.store.save(run);
@@ -1194,7 +1248,8 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     // properly (failed) instead of being left "running" in the record.
     const runner = deps.runnerForProvider?.(provider) ?? deps.runner;
     const browserInspections: string[] = [];
-    const result: AgentResult = saved ? { ...saved, ok: saved.agentOk, error: saved.agentError, structured: saved.output } : await runner
+    const result: AgentResult = saved ? { ...saved, ok: saved.agentOk, error: saved.agentError, structured: saved.output } :
+      spec.checksOnly ? { ok: true, costUsd: 0, turns: 0, durationMs: 0, summary: spec.prompt } : await runner
       .run({
         role: spec.role,
         prompt: attemptPrompt,
@@ -1252,7 +1307,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
 
     // Backstop for the lane hook: an agent can still write files through Bash.
     // For read-only roles every change is out of lane, so this undoes anything they touched.
-    const outOfLane = saved ? saved.revertedFiles ?? [] : (await changedFiles(cwd)).filter((f) => !inLane(f, spec.lane));
+    const outOfLane = spec.checksOnly ? [] : saved ? saved.revertedFiles ?? [] : (await changedFiles(cwd)).filter((f) => !inLane(f, spec.lane));
     if (!saved && outOfLane.length > 0) {
       await revertFiles(cwd, outOfLane);
       log(`    reverted out-of-lane changes: ${outOfLane.join(", ")}`);
@@ -1287,17 +1342,24 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     const requireChanges = !spec.readOnly && !spec.allowNoChanges;
     const noChanges = requireChanges && (await changedFiles(cwd)).length === 0;
     if (noChanges) log(`    ✗ no changes in the worktree`);
+    if (spec.checksOnly) {
+      const expectedHead = run.stages.findLast(({ commit }) => commit)?.commit ?? run.baseSha;
+      if (await git(["rev-parse", "HEAD"], cwd) !== expectedHead || (await changedFiles(cwd)).length) {
+        run.error = "The worktree changed after review. Review this version before running the end-to-end checks.";
+        return done("failed");
+      }
+    }
 
     // Gates run here, by the pipeline, regardless of what the agent claims.
     const dockerCheck = deps.checksDocker && spec.gates.length && !group && !noChanges;
-    verifiedSnapshot = (dockerCheck || reviewed && spec.name === "triage" && !noChanges) ? await worktreeSnapshot(cwd) : undefined;
-    if (saved && verifiedSnapshot && pending?.snapshot !== digest(verifiedSnapshot)) {
+    verifiedSnapshot = (spec.checksOnly || dockerCheck || reviewed && spec.name === "triage" && !noChanges) ? await worktreeSnapshot(cwd) : undefined;
+    if (saved && verifiedSnapshot && pending?.snapshot !== worktreeSnapshotDigest(verifiedSnapshot)) {
       recordInterruption([], "interrupted");
       prompt = `${spec.prompt}\n\nThe worktree changed before the Docker check resumed. Review the saved edits before continuing.`;
       continue;
     }
     if (dockerCheck && verifiedSnapshot) {
-      stage.pendingDockerCheck = { snapshot: digest(verifiedSnapshot), attempt: {
+      stage.pendingDockerCheck = { snapshot: worktreeSnapshotDigest(verifiedSnapshot), attempt: {
         ...base, revertedFiles: outOfLane.length ? outOfLane : undefined, gates: [], passed: false, output: result.structured,
       } };
       deps.store.save(run);
@@ -1317,6 +1379,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     if (signal?.aborted) {
       recordInterruption(gates);
       if (control?.stopped || group?.signal.aborted) return done("stopped");
+      if (spec.checksOnly) return done("failed");
       continue;
     }
 
@@ -1325,12 +1388,15 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     if (judgement?.summary !== undefined) summary = judgement.summary;
     if (judgement?.output !== undefined) output = judgement.output;
     const judgeFailed = judgement !== undefined && !judgement.passed;
-    if (judgement) log(`    ${judgement.passed ? "✓" : "✗"} ${["review", "review-recheck"].includes(spec.name) ? "review verdict" : "check"}`);
-    const passed = !noChanges && !failed && !judgeFailed;
+    if (judgement) log(`    ${judgement.passed ? "✓" : "✗"} ${["review", "review-recheck", "revision-repair-review"].includes(spec.name) ? "review verdict" : "check"}`);
+    const changedDuringChecks = spec.checksOnly && (await worktreeSnapshot(cwd)) !== verifiedSnapshot;
+    if (changedDuringChecks) summary = run.error = "The worktree changed during the checks. Review the saved edits before continuing.";
+    const passed = !noChanges && !failed && !judgeFailed && !changedDuringChecks;
 
     const record: AttemptRecord = {
       ...base,
-      summary: judgement?.summary ?? base.summary,
+      durationMs: spec.checksOnly ? gates.reduce((duration, gate) => duration + gate.durationMs, 0) : base.durationMs,
+      summary: changedDuringChecks ? summary : judgement?.summary ?? base.summary,
       revertedFiles: outOfLane.length ? outOfLane : undefined,
       noChanges: noChanges || undefined,
       gates,
@@ -1344,6 +1410,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
     deps.store.save(run);
 
     if (!passed) {
+      if (changedDuringChecks || gates.some(({ blocker }) => blocker)) return done("failed");
       failuresInARow++;
       lastFailure = failed ?? lastFailure;
       judgeFeedback = judgeFailed ? judgement!.feedback : undefined;
@@ -1398,7 +1465,7 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
       return done("stopped");
     }
     if (decision.action === "continue") {
-      log(passed ? `    ✓ approved` : spec.name === "review-recheck" ? `    ■ unresolved code review` : `    → continuing past the failure`);
+      log(passed ? `    ✓ approved` : checkpointName === "review-recheck" ? `    ■ unresolved code review` : `    → continuing past the failure`);
       return done(passed ? "passed" : "failed");
     }
     log(`    ↻ feedback sent to ${spec.role.name}`);
@@ -1409,10 +1476,27 @@ async function runStage(spec: StageSpec, run: RunRecord, deps: StageDeps): Promi
   }
 }
 
+function stageCheckCommands(spec: StageSpec) {
+  return spec.browserCheck ? [...spec.gates, BROWSER_CHECK] : spec.gates;
+}
+
+function savedStageChecks(spec: StageSpec, run: RunRecord, deps: StageDeps, snapshot: string | undefined): GateRecord[] | undefined {
+  const verified = run.verification;
+  if (!snapshot || spec.isolated || deps.checksDocker || !verified?.editsDigest ||
+      verified.editsDigest !== worktreeSnapshotDigest(snapshot) || !verified.checks.every(gateOk)) return;
+  const gates: GateRecord[] = [];
+  for (const command of stageCheckCommands(spec)) {
+    const gate = verified.checks.find((check) => check.command === command && !check.runner && !check.expectFailure);
+    if (!gate) return;
+    gates.push(gate);
+  }
+  return gates;
+}
+
 async function runStageGates(spec: StageSpec, run: RunRecord, deps: StageDeps, attempt: number, signal?: AbortSignal) {
   const worktree = spec.isolated?.worktree ?? run.worktree;
   const log = deps.log ?? (() => {});
-  const checks = spec.browserCheck ? [...spec.gates, BROWSER_CHECK] : spec.gates;
+  const checks = stageCheckCommands(spec);
   const gates: GateRecord[] = [];
   for (const [index, command] of checks.entries()) {
     const browser = index === spec.gates.length;
@@ -1443,6 +1527,7 @@ async function runStageGates(spec: StageSpec, run: RunRecord, deps: StageDeps, a
       durationMs: gate.durationMs,
       timedOut: gate.timedOut,
       outputTail: tail(gate.output, 4000),
+      blocker: wrongWay && !spec.expectGateFailure && !browser ? projectCheckBlocker(gate) : undefined,
     });
     const note = spec.expectGateFailure ? (gate.timedOut ? " (timed out)" : wrongWay ? " (expected failure, got a pass)" : " (failed as expected)") : "";
     log(`    ${wrongWay ? "✗" : "✓"} gate \`${command}\`${docker ? " in Docker" : ""}${note} (${(gate.durationMs / 1000).toFixed(1)}s)`);

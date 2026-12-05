@@ -842,7 +842,8 @@ body:has(.chat:not([hidden])) .inbox-toggle,
 .chat-run-update h2 { font-size: 15px; }
 .chat-run-update p { margin: 0; }
 .chat-run-facts, .chat-run-next { color: var(--muted); font-size: 13px; }
-.chat-run-update .btn { justify-self: start; margin-top: 4px; }
+.chat-run-recommendation { color: var(--text); }
+.chat-run-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
 
 .chat-revision {
   display: grid;
@@ -916,6 +917,125 @@ body:has(.chat:not([hidden])) .inbox-toggle,
 .chat-user .chat-text { white-space: pre-wrap; }
 .chat-text > :first-child { margin-top: 0; }
 .chat-text > :last-child { margin-bottom: 0; }
+
+.chat-avatar-preview {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  max-width: 330px;
+  margin: 12px 0 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.chat-avatar-preview figcaption { font-weight: 650; }
+
+.workout-avatar-scene {
+  display: grid;
+  justify-items: center;
+  width: 100%;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  background: radial-gradient(ellipse at 49% 65%, #173f46, #0d171e 73%);
+}
+
+.workout-avatar-robot {
+  position: relative;
+  width: 212px;
+  height: 150px;
+  color: #75dccc;
+}
+
+.workout-avatar-robot::before {
+  content: "";
+  position: absolute;
+  inset: 130px 48px 8px;
+  border-radius: 50%;
+  background: #0a131a99;
+}
+
+.workout-avatar-head, .workout-avatar-body, .workout-avatar-arm, .workout-avatar-forearm, .workout-avatar-weight {
+  position: absolute;
+  display: block;
+}
+
+.workout-avatar-head {
+  top: 25px;
+  left: 73px;
+  z-index: 1;
+  width: 59px;
+  height: 43px;
+  border: 3px solid currentColor;
+  border-radius: 17px;
+  background: radial-gradient(circle at 35% 50%, #a2ffdd 0 3px, transparent 4px),
+    radial-gradient(circle at 65% 50%, #a2ffdd 0 3px, transparent 4px), #132f38;
+}
+
+.workout-avatar-head::before {
+  content: "";
+  position: absolute;
+  top: -13px;
+  left: calc(50% - 2px);
+  width: 4px;
+  height: 12px;
+  border-radius: 3px;
+  background: currentColor;
+}
+
+.workout-avatar-body {
+  top: 68px;
+  left: 77px;
+  width: 51px;
+  height: 49px;
+  border-radius: 13px 13px 17px 17px;
+  background: linear-gradient(145deg, currentColor, #3c8c93);
+}
+
+.workout-avatar-body::before, .workout-avatar-body::after {
+  content: "";
+  position: absolute;
+  bottom: -13px;
+  width: 20px;
+  height: 15px;
+  border-radius: 4px 4px 7px 7px;
+  background: #458f93;
+}
+
+.workout-avatar-body::before { left: 3px; }
+.workout-avatar-body::after { right: 3px; }
+
+.workout-avatar-arm, .workout-avatar-forearm {
+  height: 10px;
+  border-radius: 8px;
+  transform-origin: 4px 50%;
+  background: currentColor;
+}
+
+.workout-avatar-arm { top: 75px; left: 125px; width: 29px; transform: rotate(48deg); }
+.workout-avatar-forearm { top: 92px; left: 141px; width: 34px; transform: rotate(32deg); }
+.workout-avatar-weight {
+  left: 23px;
+  top: 3px;
+  width: 31px;
+  height: 4px;
+  border-radius: 2px;
+  background: #d4c4ff;
+}
+
+.workout-avatar-weight::before, .workout-avatar-weight::after {
+  content: "";
+  position: absolute;
+  top: -7px;
+  width: 9px;
+  height: 18px;
+  border-radius: 4px;
+  background: linear-gradient(#c0a5fd, #8570b3);
+}
+
+.workout-avatar-weight::before { left: 0; }
+.workout-avatar-weight::after { right: 0; }
 
 .chat-options {
   display: grid;

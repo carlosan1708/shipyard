@@ -31,6 +31,21 @@ const e2e: Step = (req) =>
   writeFiles(req.cwd, { "e2e/add.e2e.test.js": 'import { test } from "node:test";\nimport assert from "node:assert/strict";\nimport { add } from "../src/add.js";\ntest("e2e", () => assert.equal(add(2, 2), 4));\n' });
 const approve = { verdict: "approve", summary: "Small, correct change.", findings: [{ severity: "nit", file: "src/add.js", line: 1, issue: "Number() twice reads a bit noisy." }] };
 
+test("focused Playwright keeps the unit gate and persists exact browser file filters", async () => {
+  const selected = "e2e/smoke.e2e.test.js";
+  const { deps, target } = await setup([fix, (req) => {
+    assert.ok(req.prompt.includes(`selected specs so the gate executes them: ${selected}.`));
+  }], {
+    e2e: "node -e \"process.exit(17)\"",
+    focusedPlaywright: { directory: "e2e", command: `node -e "if (!new RegExp(process.argv[1]).test('/app/${selected}')) process.exit(19)" --` },
+  });
+  const run = await runPipeline({ target, kind: "feature", request: "Fix addition", crew: ["e2e"], playwrightSpecs: [selected] }, deps);
+  assert.equal(run.status, "passed", run.error ?? "The focused run did not pass");
+  assert.deepEqual(deps.store.get(run.id)?.playwrightSpecs, [selected]);
+  assert.equal(run.stages[0]?.attempts[0]?.gates[0]?.command, "npm test");
+  assert.ok(run.stages.at(-1)?.attempts[0]?.gates[0]?.command.startsWith(target.focusedPlaywright!.command));
+});
+
 test("parallel reviews overlap in isolated snapshots for both providers", { timeout: 12_000 }, async () => {
   for (const provider of ["claude", "codex"] as const) {
     const entered = new Set<string>();
@@ -278,6 +293,73 @@ test("resuming a revision replays its assignments without re-running the orchest
   assert.equal(revised.stages[1]?.commit, backendCommit);
   assert.equal(runner.calls.length, 1);
   assert.ok(revised.stages[2]?.commit);
+});
+
+test("reviewed revisions run end-to-end checks once, only after review approves", async (t) => {
+  for (const approved of [false, true]) await t.test(approved ? "approved" : "blocked", async () => {
+    const marker = join(tempDir("sy-revision-check-"), "runs");
+    const command = `node -e 'require("node:fs").appendFileSync(${JSON.stringify(marker)}, "checked\\n")'`;
+    const { deps, target, runner } = await setup([
+      () => ({ structured: { assignments: [
+        { role: "backend", task: "Fix addition" },
+        { role: "ui-ux", task: "Improve the colors" },
+      ] } }),
+      fix,
+      (req) => writeFiles(req.cwd, { "styles.css": "body { color: navy; }\n" }),
+      (req) => {
+        assert.equal(req.role.name, "reviewer");
+        assert.equal(existsSync(marker), false, "the expensive check ran before the reviewer");
+        assert.match(readFileSync(join(req.cwd, "styles.css"), "utf8"), /navy/);
+        return { structured: approved ? approve : {
+          verdict: "request_changes", summary: "Color contrast needs a fix.",
+          findings: [{ severity: "major", file: "styles.css", line: 1, issue: "Fix the color contrast." }],
+        } };
+      },
+    ], { e2e: command });
+    const baseSha = await git(["rev-parse", "HEAD"], target.path);
+    const run = await runPipeline({ target, kind: "feature", request: "Fix and restyle", crew: [],
+      followUp: { runId: "source", brief: "Make a tiny app", baseSha, orchestrated: true, review: { baseSha } },
+    }, deps);
+    assert.equal(run.status, approved ? "passed" : "failed", run.error ?? "Unexpected revision status");
+    assert.equal(runner.calls.length, 4);
+    if (approved) {
+      assert.equal(readFileSync(marker, "utf8"), "checked\n");
+      assert.equal(run.stages.at(-1)?.attempts[0]?.gates[0]?.command, command);
+    } else {
+      assert.equal(existsSync(marker), false);
+      assert.match(run.error ?? "", /Fix the color contrast/);
+    }
+  });
+});
+
+test("a reviewed Codex revision repairs a failed end-to-end check and reviews the repair", async () => {
+  const command = `node -e 'process.exit(require("node:fs").existsSync("e2e/repaired.txt") ? 0 : 1)'`;
+  const { deps, target, runner } = await setup([
+    () => ({ structured: { assignments: [{ role: "backend", task: "Fix addition" }] } }),
+    fix,
+    (req) => {
+      assert.equal(existsSync(join(req.cwd, "e2e/repaired.txt")), false);
+      return { structured: approve };
+    },
+    (req) => {
+      assert.match(req.prompt, /exit code 1/);
+      writeFiles(req.cwd, { "e2e/repaired.txt": "The application now passes the deployment check.\n" });
+    },
+    (req) => {
+      assert.equal(req.role.name, "reviewer");
+      assert.equal(existsSync(join(req.cwd, "e2e/repaired.txt")), true);
+      return { structured: approve };
+    },
+  ], { e2e: command });
+  const baseSha = await git(["rev-parse", "HEAD"], target.path);
+  const run = await runPipeline({ target, kind: "feature", request: "Fix addition", provider: "codex", crew: [],
+    followUp: { runId: "source", brief: "Make a tiny app", baseSha, orchestrated: true, review: { baseSha } },
+  }, deps);
+  assert.equal(run.status, "passed", run.error ?? "Revision failed");
+  assert.deepEqual(run.stages.slice(-4).map(({ name, status }) => [name, status]), [
+    ["review-recheck", "passed"], ["revision-checks", "failed"], ["repair", "passed"], ["revision-repair-review", "passed"],
+  ]);
+  assert.equal(runner.calls.length, 5);
 });
 
 test("the implementer may disagree with a finding: no change, an explanation, and the tests still gate it", async () => {

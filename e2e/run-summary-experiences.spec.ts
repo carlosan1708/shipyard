@@ -24,13 +24,16 @@ type Scenario = {
   snapshot: (active: string[], inbox?: InboxItem[]) => void;
 };
 
-const test = base.extend<{ scenario: Scenario }>({
-  scenario: async ({ page }, use, info) => {
+const test = base.extend<{ scenario: Scenario; focusedTarget: boolean }>({
+  focusedTarget: [false, { option: true }],
+  scenario: async ({ page, focusedTarget }, use, info) => {
     const root = info.outputPath("workspace");
     await mkdir(root, { recursive: true });
     const config = parseConfig({
       runsDir: "runs", worktreeRoot: "worktrees",
-      targets: { sample: { path: root, test: "npm test" } },
+      targets: { sample: { path: root, test: "npm test", ...(focusedTarget ? {
+        e2e: "npm run check", focusedPlaywright: { command: "npm run test:e2e --", directory: "e2e" },
+      } : {}) } },
     }, root);
     const manager = new RunManager({ config, roles: loadRoles(), runner: new DemoRunner() });
     const server = await startUiServer({ manager, config, demo: true });
@@ -79,12 +82,93 @@ function openRunControls(page: Page) {
 function actionRequests(page: Page): string[] {
   const submissions: string[] = [];
   page.on("request", (request) => {
-    if (request.method() === "POST" && new URL(request.url()).pathname.startsWith("/api/")) {
-      submissions.push(new URL(request.url()).pathname);
+    const path = new URL(request.url()).pathname;
+    if (request.method() === "POST" && path.startsWith("/api/") && !path.endsWith("/summary")) {
+      submissions.push(path);
     }
   });
   return submissions;
 }
+
+test.describe("focused Playwright plans", () => {
+  test.use({ focusedTarget: true });
+
+  test("new runs send either the adjusted plan or the default full suite", async ({ scenario, page }) => {
+    const run = scenario.record("test-plan", "passed");
+    scenario.save(run);
+    const request = "Improve the points card";
+    const feedback = "Include workout history in Spanish";
+    const initial = "e2e/points-card.spec.ts";
+    const revised = [initial, "e2e/workout-history-es.spec.ts"];
+    const plans: unknown[] = [];
+    await page.route("**/api/playwright-plan", (route) => {
+      plans.push(route.request().postDataJSON());
+      return route.fulfill({ json: plans.length === 1 ?
+        { files: [initial], reason: "Covers changes to points and the card." } :
+        { files: revised, reason: "Adds workout history in Spanish." } });
+    });
+    const starts: Array<{ playwrightSpecs?: string[] }> = [];
+    await page.route("**/api/runs", (route) => {
+      starts.push(route.request().postDataJSON());
+      return route.fulfill({ status: 400, json: { error: "Captured the run request" } });
+    });
+    await scenario.open(run.id);
+    await page.getByRole("button", { name: "New run", exact: true }).click();
+    const form = page.getByRole("dialog", { name: "New run" });
+    await form.getByLabel("Feature request").fill(request);
+    await form.locator('tr[data-stage="e2e"] input[name="run"]').check();
+    const coverage = form.getByRole("combobox", { name: "Playwright coverage" });
+    await expect(coverage).toHaveValue("full");
+    const start = form.getByRole("button", { name: "Start run", exact: true });
+    await start.click();
+    await expect(form.getByRole("alert")).toHaveText("Captured the run request");
+    expect(starts[0]?.playwrightSpecs).toBeUndefined();
+    await coverage.selectOption("focused");
+    await start.click();
+    await expect(form.getByRole("alert")).toHaveText("Review a focused test plan or choose the full suite.");
+    await form.getByRole("button", { name: "Suggest test coverage" }).click();
+    await expect(form.getByText("1 test file selected")).toBeVisible();
+    await expect(form.getByText("Covers changes to points and the card.")).toBeVisible();
+    await expect(form.getByText(initial)).toHaveCount(0);
+    await form.getByRole("textbox", { name: "Request an adjustment" }).fill(feedback);
+    await form.getByRole("button", { name: "Update test plan" }).click();
+    await expect(form.getByText("2 test files selected")).toBeVisible();
+    await expect(form.getByText("Adds workout history in Spanish.")).toBeVisible();
+    expect(plans[1]).toMatchObject({ request, previous: [initial], feedback });
+    await start.click();
+    await expect(form.getByRole("alert")).toHaveText("Captured the run request");
+    expect(starts[1]?.playwrightSpecs).toEqual(revised);
+  });
+
+  test("a revision saves the proposed coverage for the selected run", async ({ scenario, page }) => {
+    const run = scenario.record("test-plan-revision", "passed");
+    run.completionSummary = { finishedAt: finishedTime, status: "ready", brief: {
+      summary: "The card is ready.", next: "Refine the points layout.", actions: [
+        { kind: "revision", label: "Refine the layout", request: "Refine the points layout on mobile" },
+      ],
+    } };
+    scenario.save(run);
+    await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({ json: {
+      canGiveFeedback: true, handoff: { uncommittedCount: 0, head },
+    } }));
+    await page.route(`**/api/runs/${run.id}/summary`, (route) => route.fulfill({ json: run.completionSummary }));
+    const files = ["e2e/points-card.spec.ts"];
+    await page.route("**/api/playwright-plan", (route) => route.fulfill({ json: { files, reason: "Covers the mobile points card." } }));
+    await page.route(`**/api/runs/${run.id}/feedback`, (route) => route.fulfill({ status: 400, json: { error: "Captured the revision" } }));
+    await scenario.open(run.id);
+    await openRunControls(page).update.getByRole("button", { name: "Refine the layout" }).click();
+    const draft = page.locator("#chat-revision");
+    await draft.getByRole("combobox", { name: "Playwright coverage" }).selectOption("focused");
+    const plan = page.waitForRequest("**/api/playwright-plan");
+    await draft.getByRole("button", { name: "Suggest test coverage" }).click();
+    expect((await plan).postDataJSON()).toMatchObject({ runId: run.id, request: "Refine the points layout on mobile" });
+    await expect(draft.getByText("Covers the mobile points card.")).toBeVisible();
+    const submission = page.waitForRequest(`**/api/runs/${run.id}/feedback`);
+    await draft.getByRole("button", { name: "Start revision" }).click();
+    expect((await submission).postDataJSON()).toMatchObject({ playwrightSpecs: files });
+    await expect(draft.getByRole("alert")).toHaveText("Captured the revision");
+  });
+});
 
 test("saved chat search finds message text and storage can create a local database backup", async ({ scenario, page }) => {
   const run = scenario.record("storage-run", "passed");
@@ -317,6 +401,122 @@ test("a failed check points to saved edits and keeps raw output behind technical
   expect(submissions).toEqual([]);
 });
 
+test("a package setup failure offers to recheck without asking the crew to repair the code", async ({ scenario, page }) => {
+  const failed = scenario.record("registry-blocked", "failed");
+  failed.request = "Revise the design for registry-blocked. Verifica ambos despliegues.";
+  failed.stages = [{
+    name: "backend", role: "backend", status: "failed",
+    attempts: [{ attempt: 1, agentOk: true, costUsd: 0, durationMs: 1000, summary: "Saved a draft.", turns: 1,
+      gates: [{ ...gate, command: "npm run check", outputTail: "npm error Exit handler never called!\nInternal log output" }], passed: false }],
+  }];
+  scenario.save(failed);
+  await page.route(`**/api/runs/${failed.id}/result`, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), canFixRevision: true,
+      recheckStage: "backend", handoff: { uncommittedCount: 2 } } });
+  });
+  await page.route(`**/api/runs/${failed.id}/summary`, (route) => route.fulfill({ json: {
+    finishedAt: finishedTime, status: "ready", brief: {
+      summary: "Shipyard quedó detenido y guardó dos archivos. Todavía hay que compilar y revisar permisos.",
+      next: "Repite el análisis y vuelve a revisar todo desde cero.",
+      actions: [],
+    },
+  } }));
+  const requests = actionRequests(page);
+  await scenario.open(failed.id);
+  const { update } = openRunControls(page);
+  await expect(update.getByRole("heading", { name: "Comprobación bloqueada por el entorno" })).toBeVisible();
+  await expect(update.locator("code")).toHaveText("npm run check");
+  await expect(update).toContainText("2 archivos con cambios guardados");
+  await expect(update).not.toContainText(/Retry repair|Repite el análisis|Internal log output/);
+  await update.getByRole("button", { name: "Volver a comprobar los cambios guardados" }).click();
+  await expect(page.getByRole("region", { name: "Run action" })).toBeVisible();
+  expect(requests).toEqual([]);
+});
+
+test("a successful recheck replaces stale failure advice with the continue action", async ({ scenario, page }) => {
+  const run = scenario.record("verified-edits", "failed");
+  run.verification = { head, editsDigest: "verified-edits", checks: [{ ...gate, code: 0 }] };
+  run.completionSummary = { finishedAt: finishedTime, status: "ready", brief: {
+    summary: "Firestore failed to start before the browser tests.",
+    next: "Use a different executor and run the checks again.",
+    actions: [],
+  } };
+  scenario.save(run);
+  await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({ json: {
+    handoff: { uncommittedCount: 1 }, recheckStage: "implement", savedEditsCheck: "passed",
+  } }));
+  await scenario.open(run.id);
+  const { update } = openRunControls(page);
+  await expect(update.getByRole("button", { name: "Continue run", exact: true })).toBeVisible();
+  await expect(update.getByRole("heading", { name: "Saved edits verified" })).toBeVisible();
+  await expect(update).toContainText("1 of 1 recorded checks passed.");
+  await expect(update).not.toContainText(/Firestore failed|Use a different executor/);
+});
+
+test("a failed check of saved edits keeps its retry button in the Checks panel", async ({ scenario, page }) => {
+  const run = scenario.record("retry-saved-edits", "stopped");
+  run.verification = { head, editsDigest: "saved-edits", checks: [gate] };
+  scenario.save(run);
+  await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({ json: {
+    handoff: { uncommittedCount: 1 }, recheckStage: "implement", savedEditsCheck: "failed",
+  } }));
+  await scenario.open(run.id);
+  await page.getByRole("button", { name: "Checks", exact: true }).click();
+  const result = page.getByRole("region", { name: "Run result" });
+  await expect(result.getByRole("button", { name: "Check saved edits", exact: true })).toBeVisible();
+});
+
+test("a passed run shows the recorded focused Playwright counts and retried test in chat", async ({ scenario, page }) => {
+  const run = scenario.record("playwright-passed", "passed");
+  run.playwrightSpecs = ["e2e/history.spec.ts"];
+  run.stages = [{
+    name: "e2e", role: "e2e-tester", status: "passed",
+    attempts: [{ attempt: 1, agentOk: true, costUsd: 0, turns: 1, durationMs: 1000, summary: "Browser suite finished.",
+      gates: [{ ...gate, command: "npm run check", code: 0, outputTail:
+        "::notice title=🎭 Playwright Run Summary::  1 flaky%0A    [chromium] › e2e/history.spec.ts:12:1 › resumes the exact active session%0A  8 passed (1.2m)" }], passed: true }],
+  }];
+  run.completionSummary = { finishedAt: finishedTime, status: "ready", brief: {
+    summary: "Playwright did not run.", next: "Run Playwright before closing.", actions: [],
+  } };
+  scenario.save(run);
+  await page.route(`**/api/runs/${run.id}/summary`, (route) => route.fulfill({ json: {
+    finishedAt: finishedTime, status: "ready",
+    brief: { summary: "The workout change is ready.", next: "Review the changes.", actions: [] },
+  } }));
+  await scenario.open(run.id);
+  const { update } = openRunControls(page);
+  await expect(update).toContainText("Focused Playwright (1 file) · 8 passed on the first attempt · 1 passed on retry");
+  await expect(update).toContainText("resumes the exact active session");
+  await expect(update).toContainText("The workout change is ready.");
+  await expect(update).not.toContainText("Playwright did not run.");
+});
+
+test("a reviewed revision shows end-to-end checks after code review", async ({ scenario, page }) => {
+  const run = scenario.record("review-before-checks", "running");
+  run.followUp = { runId: "previous", brief: "Revise the page", baseSha: head,
+    orchestrated: true, checksAfterReview: true, review: { baseSha: head } };
+  run.stages = [
+    { name: "orchestrate", role: "orchestrator", status: "passed", attempts: [{
+      attempt: 1, agentOk: true, costUsd: 0, turns: 1, durationMs: 1, summary: "Assigned the change.",
+      gates: [], passed: true, output: { assignments: [{ role: "backend", task: "Revise the page" }] },
+    }] },
+    { name: "backend", role: "backend", status: "passed", attempts: [] },
+    { name: "review-recheck", role: "reviewer", status: "passed", attempts: [] },
+    { name: "revision-checks", role: "reviewer", status: "running", attempts: [] },
+  ];
+  scenario.snapshot([run.id]);
+  scenario.save(run);
+  await scenario.open(run.id);
+  await page.getByRole("button", { name: "Activity", exact: true }).click();
+  await page.getByText("Technical details", { exact: true }).click();
+  const stages = page.getByRole("region", { name: "Pipeline" }).locator(".stage-node");
+  await expect(stages).toHaveCount(4);
+  await expect(stages.nth(2)).toContainText("Review recheck");
+  await expect(stages.nth(3)).toContainText("End-to-end checks");
+  await expect(stages.nth(3)).toContainText("Running the configured tests");
+});
+
 test("a stopped run shows resume as the next step without starting it", async ({ scenario, page }) => {
   test.skip(process.env.SHIPYARD_RECORD_DEMO === "1", "The recording follows the feature workflow.");
   const stopped = scenario.record("stopped-run", "stopped");
@@ -460,14 +660,62 @@ test("an unchanged run explains no-op completion without urging the user to prev
   await page.route(`**/api/runs/${unchanged.id}/result`, (route) => route.fulfill({
     json: { canPreview: true, handoff: { fileCount: 0, uncommittedCount: 0, files: [] } },
   }));
+  await page.route(`**/api/runs/${unchanged.id}/summary`, (route) => route.fulfill({ json: {
+    finishedAt: finishedTime, status: "ready", brief: {
+      summary: "The project already met the request.", next: "You can finish and archive this run.",
+      actions: [{ kind: "finish", label: "Finish and archive" }],
+    },
+  } }));
   const submissions = actionRequests(page);
   await scenario.open(unchanged.id);
   const { update, side } = openRunControls(page);
   await expect(update.getByRole("heading", { name: "Run complete", exact: true })).toBeVisible();
   await expect(update).toContainText("0 files changed.");
   await expect(update).toContainText("No checks recorded.");
-  await expect(update).toContainText("Tell Shipyard what you’d like to change.");
+  await expect(update).toContainText("The project already met the request.");
   await expect(update.getByRole("button", { name: /Preview/ })).toHaveCount(0);
   await expect(side.getByRole("region", { name: "Run details" })).toBeHidden();
+  await update.getByRole("button", { name: "Finish and archive" }).click();
+  await expect(page.getByText("Run archived", { exact: true })).toBeVisible();
+  const runs = page.getByRole("complementary", { name: "Runs" });
+  const entry = runs.getByRole("list", { name: "Run history" }).getByRole("button", { name: /Revise the design for unchanged-run/ });
+  await expect(entry).toHaveCount(0);
+  await runs.getByRole("button", { name: "Archived", exact: true }).click();
+  await expect(entry).toBeVisible();
+  expect(submissions).toEqual([]);
+});
+
+test("finishing a run requests a summary automatically and a suggested revision opens for review", async ({ scenario, page }) => {
+  const run = scenario.record("summary-follow-up", "running");
+  scenario.save(run);
+  scenario.snapshot([run.id]);
+  const requests: unknown[] = [];
+  await page.route(`**/api/runs/${run.id}/result`, (route) => route.fulfill({
+    json: { canGiveFeedback: true, handoff: { fileCount: 1, uncommittedCount: 0, files: [{ path: "README.md", status: "M" }] } },
+  }));
+  await page.route(`**/api/runs/${run.id}/summary`, (route) => {
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    return route.fulfill({ json: body.retry ? { finishedAt: finishedTime, status: "ready", brief: {
+      summary: "La guía explica cómo configurar el proyecto.",
+      next: "Conviene añadir un ejemplo antes de compartirla.",
+      actions: [{ kind: "revision", label: "Añadir un ejemplo", request: "Añade un ejemplo de configuración a la guía." },
+        { kind: "changes", label: "Ver la guía" }],
+    } } : { finishedAt: finishedTime, status: "unavailable" } });
+  });
+  const submissions = actionRequests(page);
+  await scenario.open(run.id);
+  const { update } = openRunControls(page);
+  expect(requests).toEqual([]);
+  scenario.snapshot([]);
+  scenario.save({ ...run, status: "passed", finishedAt: finishedTime });
+  await expect(update.getByText("The provider couldn’t prepare a summary.")).toBeVisible();
+  await update.getByRole("button", { name: "Retry summary" }).click();
+  await expect(update).toContainText("Conviene añadir un ejemplo antes de compartirla.");
+  await expect(update.getByRole("button", { name: "Ver la guía" })).toBeVisible();
+  await update.getByRole("button", { name: "Añadir un ejemplo" }).click();
+  await expect(page.locator("#chat-revision")).toContainText("Añade un ejemplo de configuración a la guía.");
+  await expect(page.getByRole("button", { name: "Start revision" })).toBeVisible();
+  expect(requests).toEqual([{ finishedAt: finishedTime, retry: false }, { finishedAt: finishedTime, retry: true }]);
   expect(submissions).toEqual([]);
 });

@@ -128,6 +128,7 @@
               <div class="chat-settings" id="chat-settings">
                 <label><span class="chat-sr-only" id="chat-target-label">Repository</span> <select id="chat-target" aria-labelledby="chat-target-label"><option value="">Loading repositories…</option></select></label>
                 <button type="button" class="btn btn-ghost btn-sm" id="chat-add-repo" hidden>Add repo</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="chat-deploy-firebase" hidden>Deploy Firebase</button>
                 <label id="chat-provider-field"><span class="chat-sr-only" id="chat-provider-label">Provider</span> <select id="chat-provider" aria-labelledby="chat-provider-label"><option value="claude">Claude</option><option value="codex">Codex</option></select></label>
               </div>
               <button type="button" class="btn btn-sm" id="chat-cancel" hidden>Cancel reply</button>
@@ -414,6 +415,7 @@
             <label id="nr-parallel-field" class="browser-permission" hidden><input type="checkbox" id="nr-parallel" checked><span><strong>Run code review and security review in parallel</strong><small>They inspect isolated copies. The implementer applies fixes after both reviews.</small></span></label>
           <span class="field-help" id="nr-inbox-help"></span>
         </fieldset>
+        <div id="nr-playwright"></div>
 
         <p class="form-error" id="nr-error" role="alert" hidden></p>
         <div class="dialog-actions">

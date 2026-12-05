@@ -1,4 +1,5 @@
 import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -135,6 +136,56 @@ test.describe("chat recovery", () => {
     await expect(conversation.getByText(request, { exact: true })).toHaveCount(1);
     await expect(page.getByLabel("Provider", { exact: true })).toHaveValue("codex");
   });
+});
+
+test("plays the avatar preview in chat before starting implementation", async ({ demo, page }) => {
+  test.skip(recording, "The recording follows the feature workflow.");
+  await page.route("**/api/chat", (route) => route.fulfill({ json: {
+    text: "Prueba el movimiento del avatar. Puedes revisar el acceso por separado.",
+    preview: { kind: "workout-avatar", locale: "es" },
+    options: [{ title: "Habilitar acceso con usuario y PIN", detail: "Revisa el acceso.",
+      request: "Habilitar acceso con usuario y PIN.", target: "demo-shop", kind: "feature", crew: ["security"] }],
+  } }));
+  await page.goto(demo.url);
+  const composer = page.getByRole("textbox", { name: "Message" });
+  await composer.fill("Muéstrame el avatar antes de implementar.");
+  await composer.press("Enter");
+  const conversation = page.getByRole("log", { name: "Conversation" });
+  const preview = conversation.getByRole("figure", { name: "Vista previa del avatar" });
+  await expect(preview.getByRole("img", { name: "Robot levantando una mancuerna" })).toBeVisible();
+  await preview.getByRole("button", { name: "Reproducir animación" }).click();
+  await expect.poll(() => preview.evaluate((figure) => figure.getAnimations({ subtree: true }).some((animation) => animation.playState === "running"))).toBe(true);
+  await preview.getByRole("button", { name: "Pausar animación" }).click();
+  await expect(preview.getByRole("button", { name: "Reproducir animación" })).toBeVisible();
+  await expect(conversation.getByRole("button", { name: "Review setup for Habilitar acceso con usuario y PIN" })).toBeVisible();
+  await expect(conversation.getByText("Run started", { exact: false })).toHaveCount(0);
+  await page.reload();
+  await expect(preview.getByRole("img")).toBeVisible();
+  await conversation.getByRole("button", { name: "Review setup for Habilitar acceso con usuario y PIN" }).click();
+  const setup = page.getByRole("dialog", { name: "New run" });
+  await expect(setup.locator("#nr-request")).toHaveValue("Habilitar acceso con usuario y PIN.");
+  await setup.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(conversation.getByText("Run started", { exact: false })).toHaveCount(0);
+});
+
+test("restores the workout avatar promised in a saved chat without preview metadata", async ({ demo, page }) => {
+  const id = randomUUID();
+  await page.goto(demo.url);
+  const saved = await page.request.patch(new URL(`/api/chat/history/${id}`, page.url()).href, { data: {
+    messages: [
+      { id: randomUUID(), role: "user", content: "Usuario y PIN, y el avatar ¿podrías mostrármelo antes?" },
+      { id: randomUUID(), role: "assistant", content:
+        "Así se vería el avatar en la tarjeta de puntos. La imagen muestra una pose del movimiento. La animación sería una repetición breve en la que el robot levanta y baja la mancuerna." },
+      { id: randomUUID(), role: "assistant", content: "Podemos diseñar un robot con una mancuerna." },
+    ],
+  } });
+  expect(saved.ok()).toBe(true);
+  await page.getByRole("button", { name: /Usuario y PIN, y el avatar/ }).click();
+  const preview = page.getByRole("figure", { name: "Vista previa del avatar" });
+  await expect(preview).toHaveCount(1);
+  await expect(preview.getByRole("img", { name: "Robot levantando una mancuerna" })).toBeVisible();
+  await preview.getByRole("button", { name: "Reproducir animación" }).click();
+  await expect.poll(() => preview.evaluate((figure) => figure.getAnimations({ subtree: true }).some((a) => a.playState === "running"))).toBe(true);
 });
 
 test("imports a legacy tab transcript and reopens saved chats in another browser session", async ({ demo, page, browser }) => {
@@ -587,7 +638,7 @@ test("ships a health endpoint from request to verified handoff", async ({ demo, 
     await page.reload();
     await expect(update.getByRole("heading", { name: "Revision complete", exact: true })).toBeVisible();
     const preview = update.getByRole("button", { name: "Preview the changes", exact: true });
-    await expect(update.getByRole("button")).toHaveCount(1);
+    await expect(update.getByRole("button", { name: "Finish and archive", exact: true })).toBeVisible();
     await expect(preview).toBeInViewport();
     const run = page.getByRole("complementary", { name: "Run progress" });
     await run.getByRole("button", { name: "Run details", exact: true }).click();

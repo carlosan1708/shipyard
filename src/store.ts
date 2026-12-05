@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { TokenUsage } from "./agent.ts";
 import type { FeedbackAttachment } from "./attachments.ts";
 import type { DeploymentProvider, Provider, RunEffort } from "./config.ts";
+import { projectCheckBlocker, type ProjectCheckBlocker } from "./exec.ts";
 import { HistoryDatabase } from "./history.ts";
 import type { ReferenceCheck } from "./references.ts";
 
@@ -22,6 +23,10 @@ export interface DeploymentRecord {
   workflowReview?: import("./ui/workflow-deployment.ts").WorkflowDeploymentReview;
   dispatchStarted?: boolean;
   workflowRun?: import("./ui/workflow-deployment.ts").DeploymentWorkflowRun;
+  firebasePromotion?: {
+    production: import("./config.ts").DeploymentWorkflow;
+    qaRun?: import("./ui/workflow-deployment.ts").DeploymentWorkflowRun;
+  };
 }
 
 /** What a human decided at a checkpoint. */
@@ -45,6 +50,7 @@ export interface GateRecord {
   timedOut: boolean;
   outputTail: string;
   checkedAt?: string;
+  blocker?: ProjectCheckBlocker;
 }
 
 export interface BugVerification {
@@ -112,7 +118,16 @@ export function recoverableStage(run: RunRecord): StageRecord | undefined {
 
 export function repairableRevisionStage(run: RunRecord): StageRecord | undefined {
   const stage = recoverableStage(run);
-  if (run.followUp?.orchestrated && stage && canRepairRevisionRole(stage.name)) return stage;
+  if (run.followUp?.orchestrated && stage && !blockedProjectCheck(stage) &&
+    (canRepairRevisionRole(stage.name) || (run.followUp.checksAfterReview && stage.name === "repair"))) return stage;
+}
+
+export function blockedProjectCheck(stage?: StageRecord, checks?: GateRecord[]) {
+  const failed = (checks ?? stage?.attempts.findLast((attempt) => !attempt.interrupted && attempt.gates.length)?.gates)
+    ?.find((gate) => !gate.expectFailure && !gateOk(gate));
+  if (!failed) return;
+  const kind = failed.blocker ?? projectCheckBlocker({ ...failed, output: failed.outputTail });
+  if (kind) return { kind, command: failed.command };
 }
 
 export const canRepairRevisionRole = (role: string): boolean => ["frontend", "ui-ux", "backend"].includes(role);
@@ -135,6 +150,8 @@ export interface RunFollowUp {
   brief: string;
   baseSha: string;
   orchestrated?: true;
+  /** This run checks the final revision after the independent code review. */
+  checksAfterReview?: true;
   attachments?: FeedbackAttachment[];
   review?: { baseSha: string; findings?: string };
 }
@@ -149,6 +166,7 @@ export interface RunRecord {
   createdAt: string;
   finishedAt?: string;
   completionRead?: boolean;
+  completionSummary?: import("./ui/run-summary.ts").RunSummary;
   publication?: { head: string; destination: string; pushedAt: string; pullRequestUrl?: string };
   cloudRelease?: import("./ui/cloud-release.ts").CloudRunRelease;
   firebaseRelease?: import("./ui/firebase-release.ts").FirebaseHostingRelease;
@@ -171,6 +189,8 @@ export interface RunRecord {
   effort?: RunEffort;
   /** The optional stages switched on for this run (implement always runs). */
   crew?: string[];
+  /** Explicitly chosen test paths for a focused Playwright run. */
+  playwrightSpecs?: string[];
   parallelReviews?: boolean;
   /** The role that implemented the request. */
   implementer?: string;

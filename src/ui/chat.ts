@@ -23,6 +23,7 @@ interface ChatOption {
 export interface ChatReply {
   text: string;
   options: ChatOption[];
+  preview?: { kind: "workout-avatar"; locale: "en" | "es" };
   repoActions?: RepoAction[];
   runAnswer?: RunAnswer;
   web?: { searched: boolean; sources: ChatSource[] };
@@ -98,9 +99,13 @@ export function chatProviderFailure(detail = ""): ChatProviderError {
 export const CHAT_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["text", "options", "sources"],
+  required: ["text", "options", "sources", "preview"],
   properties: {
     text: { type: "string" },
+    preview: { anyOf: [{ type: "null" }, {
+      type: "object", additionalProperties: false, required: ["kind", "locale"],
+      properties: { kind: { type: "string", enum: ["workout-avatar"] }, locale: { type: "string", enum: ["en", "es"] } },
+    }] },
     sources: { type: "array", items: { type: "object", additionalProperties: false, required: ["title", "url"],
       properties: { title: { type: "string" }, url: { type: "string" } } } },
     options: {
@@ -124,6 +129,17 @@ export const CHAT_SCHEMA = {
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+/** Older replies could promise the built-in preview without carrying its metadata. */
+export function recoverWorkoutAvatarPreview(text: string): ChatReply["preview"] {
+  if (!/\bavatar\b/i.test(text) || !/\brobot\b/i.test(text)) return;
+  if (/\bmancuerna\b/i.test(text) && /\b(?:la imagen muestra|así se vería)\b/i.test(text)) {
+    return { kind: "workout-avatar", locale: "es" };
+  }
+  if (/\bdumbbell\b/i.test(text) && /\b(?:the image shows|here is the preview|here's the preview)\b/i.test(text)) {
+    return { kind: "workout-avatar", locale: "en" };
+  }
 }
 
 export function parseChatMessages(value: unknown): ChatMessage[] | undefined {
@@ -158,5 +174,11 @@ export function parseChatReply(value: unknown, targets: Target[], selected?: Tar
     options.push({ title: option.title.trim().slice(0, 100), detail: option.detail.trim().slice(0, 500),
       request: option.request.trim(), target: target?.name ?? "", kind, crew });
   }
-  if (!reply.options.length || options.length) return { text: reply.text.trim().slice(0, 3_500), options };
+  if (!reply.options.length || options.length) {
+    const preview = record(reply.preview);
+    const text = reply.text.trim().slice(0, 3_500);
+    const avatar: ChatReply["preview"] = preview?.kind === "workout-avatar" && (preview.locale === "en" || preview.locale === "es") ?
+      { kind: preview.kind, locale: preview.locale } : recoverWorkoutAvatarPreview(text);
+    return { text, options, ...(avatar ? { preview: avatar } : {}) };
+  }
 }

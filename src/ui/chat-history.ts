@@ -2,6 +2,7 @@ import {
   chatSummary, foldHistorySearch, validChatId as validId, validChatRunId as validRunId,
   type ChatContext, type ChatRecord, type ChatSummary, type HistoryDatabase, type SavedMessage,
 } from "../history.ts";
+import { recoverWorkoutAvatarPreview } from "./chat.ts";
 
 export const CHAT_HISTORY_LIMIT = 4_000_000;
 export type { ChatSummary } from "../history.ts";
@@ -34,8 +35,12 @@ export class ChatHistory {
   get(id: string) {
     const chat = this.read(id);
     if (!chat) return;
-    const { removed: _removed, ...visible } = chat;
-    return visible;
+    const { removed: _removed, messages, ...visible } = chat;
+    return { ...visible, messages: messages.map((message) => {
+      if (message.role !== "assistant" || message.preview || typeof message.content !== "string") return message;
+      const preview = recoverWorkoutAvatarPreview(message.content);
+      return preview ? { ...message, preview } : message;
+    }) };
   }
 
   earlierContext(id: unknown, runId: unknown, firstRecentId: unknown) {
